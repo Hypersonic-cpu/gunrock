@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 
 namespace gunrock {
 namespace util {
@@ -15,13 +16,16 @@ std::string extract_dataset(std::string filename) {
   return filename.substr(0, lastindex);
 }
 
-bool is_market(std::string filename) {
-  return ((filename.substr(filename.size() - 4) == ".mtx") ||
-          (filename.substr(filename.size() - 5) == ".mmio"));
+bool is_market(std::string_view filename) {
+  const auto extension = filename.find_last_of('.');
+  if (extension == std::string_view::npos)
+    return false;
+  const auto suffix = filename.substr(extension);
+  return suffix == ".mtx" || suffix == ".mmio";
 }
 
-bool is_binary_csr(std::string filename) {
-  return filename.substr(filename.size() - 4) == ".csr";
+bool is_binary_csr(std::string_view filename) {
+  return filename.size() >= 4 && filename.substr(filename.size() - 4) == ".csr";
 }
 
 }  // namespace util

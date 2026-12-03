@@ -18,14 +18,16 @@ void test_hits(int num_arguments, char** argument_array) {
   gunrock::io::cli::parameters_t arguments(num_arguments, argument_array,
                                         "Hyperlink-Induced Topic Search");
 
-  io::matrix_market_t<vertex_t, edge_t, weight_t> mm;
-  auto [properties, coo] = mm.load(arguments.filename);
-
   format::csr_t<memory_space_t::device, vertex_t, edge_t, weight_t> csr;
+
+  graph::graph_properties_t properties;
 
   if (arguments.binary) {
     csr.read_binary(arguments.filename);
   } else {
+    io::matrix_market_t<vertex_t, edge_t, weight_t> mm;
+    auto [market_properties, coo] = mm.load(arguments.filename);
+    properties = market_properties;
     csr.from_coo(coo);
   }
 

@@ -10,19 +10,19 @@ supported_load_balances:
 
 graphs:
   soc-orkut:
-    matrix_file: /data-8/Graph-Datasets/bin/bfs-gen/soc-orkut.bin
+    matrix_file: /data-8/Graph-Datasets/bin/bfs-gen/soc-orkut.csr
     vertices: 2997166
     csr_edges: 212698418
   roadNet-CA:
-    matrix_file: /data-8/Graph-Datasets/bin/bfs-gen/roadNet-CA.bin
+    matrix_file: /data-8/Graph-Datasets/bin/bfs-gen/roadNet-CA.csr
     vertices: 1971281
     csr_edges: 5533214
   indochina-2004:
-    matrix_file: /data-8/Graph-Datasets/bin/bfs-gen/indochina-2004.bin
+    matrix_file: /data-8/Graph-Datasets/bin/bfs-gen/indochina-2004.csr
     vertices: 7414866
     csr_edges: 194109311
   hollywood-2009:
-    matrix_file: /data-8/Graph-Datasets/bin/bfs-gen/hollywood-2009.bin
+    matrix_file: /data-8/Graph-Datasets/bin/bfs-gen/hollywood-2009.csr
     vertices: 1139905
     csr_edges: 115031232
 
@@ -38,7 +38,7 @@ shared:
     - graph: indochina-2004
       source: [0]
   source_args: &source_args
-    - --binary-in
+    - --market
     - "{matrix}"
     - --src
     - "{source}"
@@ -50,7 +50,7 @@ shared:
     - --json_file
     - native.json
   pr_args: &pr_args
-    - --binary-in
+    - --market
     - "{matrix}"
     - --num_runs
     - "{runs}"
@@ -97,7 +97,7 @@ applications:
       flag: *advance_lb_flag
       policy: block_mapped
     args:
-      - --binary-in
+      - --market
       - "{matrix}"
       - --reduce
       - "{reduce}"

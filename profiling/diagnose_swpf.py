@@ -61,7 +61,7 @@ def cases(native, binaries, inputs):
             result.append(dict(app=row["app"], graph=row["graph"], variant=label,
                                swpf=algorithm, target=target, distance=distance,
                                command=[str((binaries / row["app"]).resolve()),
-                                        "--binary-in", str(inputs / (row["graph"] + ".bin")),
+                                        "--market", str(inputs / (row["graph"] + ".csr")),
                                         "--src", "13331", "--num_runs", "1",
                                         "--advance", "merge_path", "--swpf", algorithm,
                                         "--swpf-target", target, "--swpf-distance", str(distance)]))

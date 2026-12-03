@@ -71,8 +71,7 @@ def validate(plan, output):
         for graph, path, sources in small:
             for source in sources:
                 command = list(case["command"])
-                index = command.index("--binary-in")
-                command[index:index + 2] = ["--market", str(path)]
+                command[command.index("--market") + 1] = str(path)
                 command[command.index("--src") + 1] = str(source)
                 commands.append((graph, source, command))
         commands.append((case["graph"], 13331, case["command"]))

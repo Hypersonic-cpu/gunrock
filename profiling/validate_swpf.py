@@ -70,7 +70,7 @@ def main():
                     output = folder / app.name / graph / f"src-{source}" / variant
                     output.mkdir(parents=True, exist_ok=True)
                     command = [str((args.build_bin / app.name).resolve()),
-                               "--binary-in" if args.large else "--market", str(path),
+                               "--market", str(path),
                                "--src", str(source), "--num_runs", "2", "--validate",
                                "--advance", "merge_path", "--swpf", algorithm,
                                "--swpf-target", target, "--swpf-distance", str(distance)]

@@ -4,9 +4,10 @@ using namespace gunrock;
 using namespace memory;
 
 void mtx2bin(int num_arguments, char** argument_array) {
-  if (num_arguments != 2) {
-    std::cerr << "usage: " << argument_array[0] << " <inpath>" << std::endl;
-    exit(1);
+  if (num_arguments != 2 && num_arguments != 3) {
+    std::cerr << "Usage: " << argument_array[0] << " <input.mtx> [output.csr]"
+              << std::endl;
+    exit(EXIT_FAILURE);
   }
 
   // --
@@ -20,7 +21,11 @@ void mtx2bin(int num_arguments, char** argument_array) {
   // IO
 
   std::string inpath = argument_array[1];
-  std::string outpath = inpath + ".csr";
+  std::string outpath = num_arguments == 3 ? argument_array[2] : inpath + ".csr";
+  if (!util::is_binary_csr(outpath) || inpath == outpath) {
+    std::cerr << "Error: output must be a separate .csr file" << std::endl;
+    exit(EXIT_FAILURE);
+  }
 
   io::matrix_market_t<vertex_t, edge_t, weight_t> mm;
   auto [properties, coo] = mm.load(inpath);

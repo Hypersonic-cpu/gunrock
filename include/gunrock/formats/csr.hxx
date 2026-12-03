@@ -202,6 +202,8 @@ struct csr_t {
 
   void write_binary(std::string filename) {
     FILE* file = fopen(filename.c_str(), "wb");
+    error::throw_if_exception(file == nullptr,
+                              "Could not open binary CSR output: " + filename);
 
     // Write metadata
     fwrite(&number_of_rows, sizeof(index_t), 1, file);

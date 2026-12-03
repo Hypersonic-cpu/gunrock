@@ -57,15 +57,15 @@ swpf_variants:
   distance: 8
 graphs:
   roadNet-CA:
-    binary_file: roadNet-CA.bin
+    binary_file: roadNet-CA.csr
     vertices: 1971281
     csr_edges: 5533214
   indochina-2004:
-    binary_file: indochina-2004.bin
+    binary_file: indochina-2004.csr
     vertices: 7414866
     csr_edges: 194109311
   soc-orkut:
-    binary_file: soc-orkut.bin
+    binary_file: soc-orkut.csr
     vertices: 2997166
     csr_edges: 212698418
 applications:
@@ -75,7 +75,7 @@ applications:
       flag: --advance_load_balance
       policy: merge_path
     args: &id001
-    - --binary-in
+    - --market
     - '{binary}'
     - --src
     - '{source}'

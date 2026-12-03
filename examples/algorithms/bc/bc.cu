@@ -31,10 +31,6 @@ void test_bc(int num_arguments, char** argument_array) {
     auto [market_properties, coo] = mm.load(arguments.filename);
     properties = market_properties;
     csr.from_coo(coo);
-
-    if (!arguments.binary_output_filename.empty()) {
-      csr.write_binary(arguments.binary_output_filename);
-    }
   }
 
   // --

@@ -272,7 +272,7 @@ class NsysTraceRunner:
             raise ProfileConfigError(
                 "suite config must set binary_root when an application uses {binary}"
             )
-        binary_name = Path(graph.matrix_file).with_suffix(".bin").name
+        binary_name = Path(graph.matrix_file).with_suffix(".csr").name
         return self.suite.binary_root / binary_name
 
     def prepare_run(self, cases):

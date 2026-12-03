@@ -4,8 +4,13 @@ BFS, SSSP, and both BC traversals support NVIDIA cache prefetch instructions in
 `merge_path` advance. Select `--advance=merge_path` for BFS/SSSP; BC already uses
 this traversal. Existing callers and CLI defaults use `--swpf=none`.
 
+Pass a Matrix Market (`.mtx`) or binary CSR (`.csr`) file to `--market`.
+Use `csr_binary` to generate a CSR file. The optional output path defaults
+to the input path with `.csr` appended.
+
 ```bash
-./build-v2/bin/bfs --binary-in graph.bin --src 13331 \
+./build-v2/bin/csr_binary graph.mtx graph.csr
+./build-v2/bin/bfs --market graph.csr --src 13331 \
   --advance=merge_path --swpf=spp --swpf-target=l2 --swpf-distance=2
 ```
 
@@ -63,7 +68,7 @@ python3 profiling/swpf_resources.py --build-bin build-v2/bin \
   --output-dir RESULTS/resources
 ```
 
-The YAML specifies the binary root and filenames, graph dimensions, source,
+The YAML specifies the CSR root and filenames, graph dimensions, source,
 repeat count, and all prefetch variants. The native runner keeps every one of
 10 program-reported CUDA-event algorithm timings and reports median, mean,
 standard deviation, and range. Algorithm timing includes all traversal kernels,

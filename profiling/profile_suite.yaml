@@ -1,7 +1,7 @@
 # Single-run copy of the native suite for profiler captures.
 # Each selected application/graph is launched once by the profiler.
 runs: 1
-# Binary names are derived from graph matrix_file stems by replacing .mtx with .bin.
+# Binary names are derived from graph matrix_file stems by replacing .mtx with .csr.
 binary_root: /data-8/Graph-Datasets/bin/bfs-gen
 
 gpu_metrics:
@@ -43,7 +43,7 @@ shared:
     - graph: indochina-2004
       source: [0]
   source_args: &source_args
-    - --binary-in
+    - --market
     - "{binary}"
     - --src
     - "{source}"
@@ -55,7 +55,7 @@ shared:
     - --json_file
     - native.json
   pr_args: &pr_args
-    - --binary-in
+    - --market
     - "{binary}"
     - --num_runs
     - "{runs}"
@@ -97,7 +97,7 @@ applications:
       flag: *advance_lb_flag
       policy: block_mapped
     args:
-      - --binary-in
+      - --market
       - "{binary}"
       - --reduce
       - "{reduce}"

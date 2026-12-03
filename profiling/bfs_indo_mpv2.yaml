@@ -35,7 +35,7 @@ graphs:
 shared:
   advance_lb_flag: &advance_lb_flag --advance_load_balance
   source_args: &source_args
-    - --binary-in
+    - --market
     - "{binary}"
     - --src
     - "{source}"

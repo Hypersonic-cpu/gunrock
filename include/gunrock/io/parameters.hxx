@@ -21,7 +21,6 @@ struct parameters_t {
   std::string json_dir = ".";
   std::string json_file = "";
   std::string tag_string = "";
-  std::string binary_output_filename = "";
   int num_runs = 1;
   cxxopts::Options options;
   bool export_metrics = false;
@@ -56,12 +55,8 @@ struct parameters_t {
     options.add_options()("help", "Print help")  // help
         ("export_metrics",
          "export performance analysis metrics")  // performance evaluation
-        ("m,market", "Matrix file", cxxopts::value<std::string>())  // mtx file
-        ("binary-in", "Read graph from a binary CSR file",
-         cxxopts::value<std::string>())("binary-out",
-                                        "Write the CSR graph to a binary file "
-                                        "after loading MatrixMarket input",
-                                        cxxopts::value<std::string>())(
+        ("m,market", "Input file (.mtx, .mmio or .csr)",
+         cxxopts::value<std::string>())(
             "d,json_dir", "JSON output directory",
             cxxopts::value<std::string>())  // json output directory
         ("f,json_file", "JSON output file",
@@ -111,55 +106,20 @@ struct parameters_t {
     // Parse command line arguments
     auto result = options.parse(argc, argv);
 
-    if (result.count("help")) {
+    if (result.count("help") || !result.count("market")) {
       std::cout << options.help({""}) << std::endl;
       std::exit(0);
     }
-
-    const bool has_market = result.count("market") != 0;
-    const bool has_binary_in = result.count("binary-in") != 0;
-    const bool has_binary_out = result.count("binary-out") != 0;
-    const bool supports_binary_csr =
-        algorithm == "Breadth First Search" ||
-        algorithm == "Single Source Shortest Path" ||
-        algorithm == "Betweenness Centrality" || algorithm == "Page Rank";
 
     auto fail = [](const std::string& message) {
       std::cerr << "Error: " << message << std::endl;
       std::exit(EXIT_FAILURE);
     };
 
-    if (has_market && has_binary_in) {
-      fail("--market and --binary-in are mutually exclusive");
-    }
-    if (has_binary_out && !has_market) {
-      fail("--binary-out requires --market MatrixMarket input");
-    }
-    if ((has_binary_in || has_binary_out) && !supports_binary_csr) {
-      fail("--binary-in and --binary-out are not supported by this workload");
-    }
-    if (!has_market && !has_binary_in) {
-      std::cout << options.help({""}) << std::endl;
-      std::exit(0);
-    }
-
-    if (has_market) {
-      filename = result["market"].as<std::string>();
-      if (util::is_binary_csr(filename)) {
-        binary = true;
-      } else if (!util::is_market(filename)) {
-        fail("--market must name a MatrixMarket file");
-      }
-      if (has_binary_out && binary) {
-        fail("--binary-out requires a MatrixMarket file, not binary CSR input");
-      }
-    } else {
-      filename = result["binary-in"].as<std::string>();
-      binary = true;
-    }
-
-    if (has_binary_out) {
-      binary_output_filename = result["binary-out"].as<std::string>();
+    filename = result["market"].as<std::string>();
+    binary = util::is_binary_csr(filename);
+    if (!binary && !util::is_market(filename)) {
+      fail("--market requires a .mtx, .mmio or .csr file");
     }
 
     if (result.count("validate") == 1) {

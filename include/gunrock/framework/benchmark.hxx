@@ -48,6 +48,8 @@ struct host_benchmark_t {
 };
 
 benchmark_t benchmark_instance;
+
+#if ESSENTIALS_COLLECT_METRICS
 __managed__ device_benchmark_t BXXX;
 
 __device__ void LOG_EDGE_VISITED(size_t edges) {
@@ -58,6 +60,7 @@ __device__ void LOG_VERTEX_VISITED(size_t vertices) {
   math::atomic::add(BXXX.d_vertices_visited,
                     static_cast<unsigned int>(vertices));
 }
+#endif
 
 void INIT_BENCH() {
 #if ESSENTIALS_COLLECT_METRICS

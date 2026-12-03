@@ -26,7 +26,7 @@ The optional `python/` package is separate and requires Python >=3.9. For it, us
 Configure an NVIDIA build with your GPU architecture (`90` is H100; see `README.md` for common codes):
 
 ```bash
-cmake -S . -B build \
+cmake -S . -B build/sm86_profile \
     -DESSENTIALS_NVIDIA_BACKEND=ON -DESSENTIALS_AMD_BACKEND=OFF \
     -DESSENTIALS_BUILD_BENCHMARKS=ON -DESSENTIALS_BUILD_EXAMPLES=OFF \
     -DESSENTIALS_BUILD_TESTS=OFF -DNVBench_ENABLE_CUPTI=ON \
@@ -38,6 +38,27 @@ cmake --build build --target tc_bench -j"$(nproc)"
 Replace `86` with your GPU architecture. Replace `tc_bench` to build another target, such as `bfs_bench`; executables are written to `build/bin/`. Run Triangle Counting on one GPU with `./build/bin/tc_bench --devices 0 --market datasets/roadNet-CA/roadNet-CA.mtx --reduce true`. Download standard matrices with `make -C datasets STANDARD`. Run native tests with `ctest --test-dir build --output-on-failure`. Run Python tests from `python/` with `pytest tests/ -v` inside `.venv`.
 
 Generate full benchmark set by `for BENCHNAME in {bc,bfs,color,geo,hits,kcore,mst,ppr,pr,spgemm,spmv,sssp,tc}_bench; do cmake --build build --target $BENCHNAME -j$(nproc); done`.
+
+### For FlashGPU-Sim Simulation
+
+The compute capability version should equals the architecture you want to simulate.
+
+For H100:
+```bash
+cmake -S . -B build/sm90_sim \
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc \
+  -DCUDAToolkit_ROOT=/usr/local/cuda-12.8 \
+  -DCMAKE_CUDA_ARCHITECTURES=90 \
+  -DESSENTIALS_NVIDIA_BACKEND=ON \
+  -DESSENTIALS_AMD_BACKEND=OFF \
+  -DESSENTIALS_BUILD_EXAMPLES=ON \
+  -DESSENTIALS_BUILD_TESTS=OFF \
+  -DESSENTIALS_BUILD_BENCHMARKS=OFF \
+  -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared
+```
+
+Note that you must compile workloads with `Shared` runtime library in order to use simulator's `.so` at runtime.
+Also, turn off interal benchmarking, or simulation fault occurs.
 
 ## Coding Style & Naming Conventions
 

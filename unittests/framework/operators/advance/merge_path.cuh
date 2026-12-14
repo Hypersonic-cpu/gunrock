@@ -90,4 +90,101 @@ TEST(operators_advance, merge_path_v2_bfs_multiple_tiles) {
   for (int leaf = first_leaf; leaf < vertices; ++leaf)
     EXPECT_EQ(actual[leaf], 2) << leaf;
 }
+
+template <typename graph_t>
+struct count_merge_path_edges_t {
+  graph_t graph;
+  int* counts;
+
+  __device__ bool operator()(int src, int dst, int edge, float weight) const {
+    if (edge < graph.get_starting_edge(src) ||
+        edge >= graph.get_starting_edge(src) + graph.get_number_of_neighbors(src) ||
+        dst != graph.get_destination_vertex(edge) || weight != 2.5f)
+      asm volatile("trap;");
+    math::atomic::add(counts + edge, 1);
+    return true;
+  }
+};
+
+TEST(operators_advance, merge_path_v2_frontier_edge_occurrences) {
+  using namespace operators;
+  using frontier_t = frontier::frontier_t<int, int>;
+  constexpr int vertices = 7;
+  const int invalid = gunrock::numeric_limits<int>::invalid();
+  const std::vector<int> source_rows{4, invalid, 0, 1, 1, 2, 6, 5, 3};
+  const std::vector<int> degrees{0, 1, 0, 1288, 1, 0, 0};
+
+  for (int long_degree : {0, 1, 3, 4, 5, 6, 627, 628, 629, 630, 631, 632, 1288}) {
+    SCOPED_TRACE(long_degree);
+    std::vector<int> offsets{0};
+    std::vector<int> columns;
+    for (int v = 0; v < vertices; ++v) {
+      const int degree = v == 3 ? long_degree : degrees[v];
+      for (int i = 0; i < degree; ++i)
+        columns.push_back((i + v) % vertices);
+      offsets.push_back(columns.size());
+    }
+
+    format::csr_t<memory_space_t::device, int, int, float> csr(
+        vertices, vertices, columns.size());
+    csr.row_offsets = offsets;
+    csr.column_indices = columns;
+    thrust::fill(csr.nonzero_values.begin(), csr.nonzero_values.end(), 2.5f);
+    auto graph = graph::build<memory_space_t::device>(
+        graph::graph_properties_t{}, csr);
+    frontier_t input(source_rows.size()), output;
+    thrust::copy(source_rows.begin(), source_rows.end(), input.begin());
+    thrust::device_vector<int> segments, visits(columns.size());
+    gcuda::multi_context_t context(0);
+    const count_merge_path_edges_t<decltype(graph)> visit{graph, visits.data().get()};
+
+    std::vector<int> expected_output;
+    std::vector<int> expected_visits(columns.size());
+    for (int src : source_rows) {
+      if (src == invalid)
+        continue;
+      for (int edge = offsets[src]; edge < offsets[src + 1]; ++edge) {
+        expected_output.push_back(columns[edge]);
+        ++expected_visits[edge];
+      }
+    }
+    constexpr auto lb = load_balance_t::merge_path_v2;
+    constexpr auto direction = advance_direction_t::forward;
+    advance::execute<lb, direction, advance_io_type_t::vertices,
+                     advance_io_type_t::vertices>(
+        graph, visit, &input, &output, segments, context);
+    const thrust::host_vector<int> actual_visits(visits);
+    EXPECT_TRUE(std::equal(actual_visits.begin(), actual_visits.end(),
+                           expected_visits.begin(), expected_visits.end()));
+    const thrust::host_vector<int> actual_output(
+        thrust::device_pointer_cast(output.data()),
+        thrust::device_pointer_cast(output.data()) + output.get_number_of_elements());
+    EXPECT_TRUE(std::equal(actual_output.begin(), actual_output.end(),
+                           expected_output.begin(), expected_output.end()));
+
+    thrust::fill(visits.begin(), visits.end(), 0);
+    advance::execute<lb, direction, advance_io_type_t::vertices,
+                     advance_io_type_t::none>(
+        graph, visit, &input, static_cast<frontier_t*>(nullptr), segments,
+        context);
+    EXPECT_EQ(thrust::host_vector<int>(visits), actual_visits);
+
+    thrust::fill(visits.begin(), visits.end(), 0);
+    advance::execute<lb, direction, advance_io_type_t::graph,
+                     advance_io_type_t::none>(
+        graph, visit, static_cast<frontier_t*>(nullptr),
+        static_cast<frontier_t*>(nullptr), segments, context);
+    const thrust::host_vector<int> graph_visits(visits);
+    for (int count : graph_visits)
+      EXPECT_EQ(count, 1);
+  }
+}
+
+TEST(operators_advance, merge_path_v2_grid_flattening) {
+  using operators::advance::merge_path_v2::tile_index;
+  for (std::size_t x = 0; x < 3; ++x)
+    for (std::size_t y = 0; y < 2; ++y)
+      EXPECT_EQ(tile_index(x, y, 2), x * 2 + y);
+  EXPECT_EQ(tile_index(2147483647, 1, 3), 6442450942ull);
+}
 #endif

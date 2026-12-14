@@ -13,6 +13,7 @@
 
 #include <gunrock/cuda/context.hxx>
 #include <gunrock/error.hxx>
+#include <gunrock/util/type_limits.hxx>
 #include <thrust/transform_scan.h>
 #include <thrust/transform_reduce.h>
 
@@ -22,6 +23,18 @@
 namespace gunrock {
 namespace operators {
 namespace advance {
+
+template <typename edge_t>
+struct checked_scan_add_t {
+  __host__ __device__ edge_t operator()(edge_t lhs, edge_t rhs) const {
+    constexpr auto overflow = gunrock::numeric_limits<edge_t>::invalid();
+    constexpr auto limit = std::numeric_limits<edge_t>::max();
+    // On overflow, propagate the sentinel through all subsequent scan tiles.
+    if (lhs == overflow || rhs == overflow || lhs > limit - rhs)
+      return overflow;
+    return lhs + rhs;
+  }
+};
 
 /**
  * @brief Given a frontier and a graph, find the offsets segments for the output
@@ -38,7 +51,8 @@ namespace advance {
  * frontier.
  * @return std::size_t number of total elements in the output frontier.
  */
-template <typename graph_t, typename frontier_t, typename work_tiles_t>
+template <typename graph_t, typename frontier_t, typename work_tiles_t,
+          bool check_overflow = false>
 std::size_t compute_output_offsets(graph_t& G,
                                    frontier_t* input,
                                    work_tiles_t& segments,
@@ -67,6 +81,8 @@ std::size_t compute_output_offsets(graph_t& G,
       return G.get_number_of_neighbors(v);
   };
 
+  using scan_op_t = std::conditional_t<check_overflow, checked_scan_add_t<edge_t>,
+                                      thrust::plus<edge_t>>;
   auto new_length = thrust::transform_exclusive_scan(
       context.execution_policy(),  // execution policy
       thrust::make_counting_iterator<std::size_t>(0),  // input iterator: first
@@ -75,7 +91,7 @@ std::size_t compute_output_offsets(graph_t& G,
       segments.begin(),                                // output iterator
       segment_sizes,                                   // unary operation
       edge_t(0),                                       // initial value
-      thrust::plus<edge_t>()                           // binary operation
+      scan_op_t{}                                     // binary operation
   );
 
   // thrust::host_vector construction from device memory implicitly synchronizes
@@ -107,6 +123,11 @@ std::size_t compute_output_offsets(graph_t& G,
       segments.data() + location_of_total_scanned_items,
       segments.data() + location_of_total_scanned_items + 1);
 
+  if constexpr (check_overflow) {
+    error::throw_if_exception(
+        !gunrock::util::limits::is_valid(size_of_output[0]),
+        "Advance frontier edge count exceeds the graph offset range");
+  }
   return size_of_output[0];
 }
 

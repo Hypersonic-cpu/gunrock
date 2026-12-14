@@ -1,5 +1,7 @@
 #pragma once
 
+#include <type_traits>
+
 #include <gunrock/framework/operators/advance/swpf/prefetch_ptx.hxx>
 
 namespace gunrock::operators::advance::swpf {
@@ -16,6 +18,7 @@ template <typename distance_t, bool read_source = false>
 struct distance_prefetch_t {
   // BFS only updates destination depth; SSSP reads source distance and weight.
   static constexpr bool uses_edge_weights = read_source;
+  static constexpr bool allows_edge_reordering = true;
 
   distance_t* distances;
 
@@ -27,6 +30,31 @@ struct distance_prefetch_t {
     prefetch_atomic_target(distances + dst);
   }
 };
+
+template <typename weight_t>
+struct pr_state_prefetch_t {
+  static constexpr bool uses_edge_weights = true;
+  static constexpr bool allows_edge_reordering = true;
+
+  const weight_t* previous_ranks;
+  const weight_t* inverse_weights;
+  weight_t* ranks;
+
+  template <swpf_target_t target, typename vertex_t>
+  __device__ __forceinline__ void operator()(vertex_t src, vertex_t dst) const {
+    prefetch_read<target>(previous_ranks + src);
+    prefetch_read<target>(inverse_weights + src);
+    prefetch_atomic_target(ranks + dst);
+  }
+};
+
+template <typename hook_t, typename = void>
+struct permits_edge_reordering : std::false_type {};
+
+template <typename hook_t>
+struct permits_edge_reordering<hook_t, std::void_t<decltype(
+    hook_t::allows_edge_reordering)>>
+    : std::bool_constant<hook_t::allows_edge_reordering> {};
 
 template <typename vertex_t, typename weight_t>
 struct bc_forward_prefetch_t {

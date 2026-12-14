@@ -6,6 +6,40 @@ namespace gunrock::operators::advance::swpf {
 
 template <>
 struct swpf_policy<swpf_algorithm_t::gp> {
+  template <typename record_t, int max_slots, typename next_t,
+            typename discover_t, typename load_t, typename loaded_t,
+            typename consume_t, typename finish_t>
+  __device__ __forceinline__ static void run_grouped(
+      int group, next_t next, discover_t discover, load_t load, loaded_t loaded,
+      consume_t consume, finish_t finish) {
+    while (true) {
+      int count = 0;
+#pragma unroll
+      for (int slot = 0; slot < max_slots; ++slot) {
+        record_t record{};
+        if (slot >= group || !next(record))
+          break;
+        discover(slot, record);
+        ++count;
+      }
+      if (count == 0)
+        break;
+#pragma unroll
+      for (int slot = 0; slot < max_slots; ++slot)
+        if (slot < count)
+          load(slot);
+      finish();
+#pragma unroll
+      for (int slot = 0; slot < max_slots; ++slot)
+        if (slot < count)
+          loaded(slot);
+#pragma unroll
+      for (int slot = 0; slot < max_slots; ++slot)
+        if (slot < count)
+          consume(slot);
+    }
+  }
+
   template <int distance,
             int max_edges,
             swpf_target_t target,

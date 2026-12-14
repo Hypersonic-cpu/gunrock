@@ -108,8 +108,10 @@ void execute(graph_t& G,
              gcuda::multi_context_t& context,
              swpf_options_t swpf_options = {},
              state_prefetch_t state_prefetch = {}) {
-  if constexpr (lb != load_balance_t::merge_path) {
-    if (swpf_options.algorithm != swpf_algorithm_t::none)
+  if constexpr (lb != load_balance_t::merge_path_v2) {
+    if (swpf_options.mechanism != swpf_mechanism_t::legacy ||
+        (lb != load_balance_t::merge_path &&
+         swpf_options.algorithm != swpf_algorithm_t::none))
       error::throw_if_exception(
           hipErrorInvalidValue,
           "Software prefetch requires merge_path advance");
@@ -123,7 +125,7 @@ void execute(graph_t& G,
 #if __HIP_PLATFORM_NVIDIA__
     } else if constexpr (lb == load_balance_t::merge_path_v2) {
       merge_path_v2::execute<direction, input_type, output_type>(
-          G, op, input, output, segments, *context0, state_prefetch);
+          G, op, input, output, segments, *context0, swpf_options, state_prefetch);
 #endif
     } else if constexpr (lb == load_balance_t::merge_path) {
       merge_path::execute<direction, input_type, output_type>(
@@ -266,8 +268,10 @@ void execute_runtime(graph_t& G,
                      bool swap_buffers = true,
                      swpf_options_t swpf_options = {},
                      state_prefetch_t state_prefetch = {}) {
-  if (swpf_options.algorithm != swpf_algorithm_t::none &&
-      lb != load_balance_t::merge_path)
+  if (lb != load_balance_t::merge_path_v2 &&
+      (swpf_options.mechanism != swpf_mechanism_t::legacy ||
+       (swpf_options.algorithm != swpf_algorithm_t::none &&
+        lb != load_balance_t::merge_path)))
     error::throw_if_exception(hipErrorInvalidValue,
                               "Software prefetch requires merge_path advance");
   // Dispatch to appropriate template instantiation based on runtime enum value

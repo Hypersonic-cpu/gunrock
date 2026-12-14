@@ -1,5 +1,5 @@
 // Compile-only regression: unweighted hooks must work with no weight accessors.
-#include <gunrock/framework/operators/advance/swpf/types.hxx>
+#include <gunrock/framework/operators/advance/swpf/v2_schedule.hxx>
 
 namespace swpf = gunrock::operators::advance::swpf;
 using gunrock::operators::swpf_target_t;
@@ -46,4 +46,34 @@ __global__ void check_unweighted_hooks(int* columns,
   check_hook(graph, bfs_hook_t{labels});
   check_hook(graph, bc_forward_hook_t{labels, sigmas});
   check_hook(graph, bc_backward_hook_t{labels, sigmas, deltas, bc_values});
+}
+
+__global__ void check_v2_unweighted(int* columns, int* labels) {
+  __shared__ __align__(16) unsigned char buffer[4 * 128 * 16];
+  const unweighted_graph_t graph{columns};
+  const bfs_hook_t hook{labels};
+  swpf::shared_slots_t<unweighted_graph_t, false> shared(buffer, 4 * 128);
+  swpf::register_slots_t<unweighted_graph_t, 4> registers;
+  int remaining = 2;
+  auto next = [&](swpf::edge_record_t<unweighted_graph_t>& record) {
+    if (remaining == 0)
+      return false;
+    record.edge = --remaining;
+    return true;
+  };
+  auto consume = [&](const swpf::edge_record_t<unweighted_graph_t>& record) {
+    labels[record.edge] = record.destination;
+  };
+  using namespace gunrock::operators;
+  swpf::run_buffered<swpf_algorithm_t::gp, swpf_mechanism_t::off,
+                     swpf_target_t::l2, swpf_scope_t::csr, 0>(
+      graph, hook, registers, 4, 4, next, consume);
+  remaining = 2;
+  swpf::run_buffered<swpf_algorithm_t::gp, swpf_mechanism_t::hint,
+                     swpf_target_t::l2, swpf_scope_t::both, 0>(
+      graph, hook, shared, 4, 4, next, consume);
+  remaining = 2;
+  swpf::run_buffered<swpf_algorithm_t::gp, swpf_mechanism_t::async_copy,
+                     swpf_target_t::l2, swpf_scope_t::csr, 0>(
+      graph, hook, shared, 4, 4, next, consume);
 }

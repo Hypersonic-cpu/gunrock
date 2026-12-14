@@ -29,6 +29,38 @@ struct swpf_policy<swpf_algorithm_t::spp> {
         records[i] = record;
   }
 
+  template <int stages, typename record_t, typename next_t, typename discover_t,
+            typename load_t, typename consume_t>
+  __device__ __forceinline__ static void run_pipeline(
+      int distance, int capacity, next_t next, discover_t discover, load_t load,
+      consume_t consume) {
+    const int lead = (stages - 1) * distance;
+    int produced = 0;
+    bool exhausted = false;
+    for (int step = 0; !exhausted || step < produced + lead; ++step) {
+      if (!exhausted) {
+        record_t record{};
+        if (next(record)) {
+          const int slot = produced % capacity;
+          discover(slot, record);
+          if constexpr (stages == 2)
+            load(slot);
+          ++produced;
+        } else {
+          exhausted = true;
+        }
+      }
+      if constexpr (stages == 3) {
+        const int at = step - distance;
+        if (at >= 0 && at < produced)
+          load(at % capacity);
+      }
+      const int at = step - lead;
+      if (at >= 0 && at < produced)
+        consume(at % capacity);
+    }
+  }
+
   template <int distance,
             int max_edges,
             swpf_target_t target,

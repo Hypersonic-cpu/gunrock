@@ -126,8 +126,14 @@ __global__ void merge_path_v2_kernel(graph_t G,
   const int edges = last.y - first.y;
   // The lookahead belongs to the last row when this tile ends inside it.
   const int row_ends = rows + (last.x < elements);
-  for (int i = threadIdx.x; i < row_ends; i += blockDim.x)
-    tile_row_ends[i] = row_end_offsets[first.x + i];
+  for (int base = 0; base < row_ends; base += blockDim.x) {
+    const int i = base + threadIdx.x;
+    if (i < row_ends)
+      tile_row_ends[i] = row_end_offsets[first.x + i];
+  }
+  // The last iteration can have only part of a warp writing row ends.
+  // Reconverge every warp before publishing the tile to the block.
+  __syncwarp();
   __syncthreads();
 
   const int local_begin = threadIdx.x * items_per_thread;

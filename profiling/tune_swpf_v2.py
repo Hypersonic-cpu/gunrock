@@ -336,7 +336,8 @@ def report(folder):
     columns = ["case", "stage", "variant", "gpu_median_ms", "gpu_mad_ms",
                "original_ms", "reference_ms", "speedup", "vs_original",
                "paired_off_ms", "vs_paired_off", "samples", "iterations", "v2_configuration",
-               "dynamic_shared_bytes", "fastest_observed_ms", "within_mad", *resource_columns]
+               "first_run_ms", "gpu_mean_ms", "gpu_stddev_ms", "gpu_min_ms", "gpu_max_ms",
+               "process_wall_s", "host_user_cpu_s", "host_system_cpu_s", "dynamic_shared_bytes", "fastest_observed_ms", "within_mad", *resource_columns]
     all_rows = []
     finalists = {}
     for key, rows in sorted(history.items()):
@@ -410,7 +411,10 @@ def run_finalist_rounds(runner, out):
         for (app, case), row in zip(runner.suite.cases(), runner.rows):
             key = app.name, case.graph, case.source, case.variant_name()
             data = per_case.setdefault(key, {"row": row.copy(), "samples": [],
-                                             "iterations": [], "rounds": 0})
+                                             "iterations": [],
+                                             "process_wall_s": 0.0,
+                                             "host_user_cpu_s": 0.0,
+                                             "host_system_cpu_s": 0.0})
             if row["status"] != "OK":
                 data["row"].update(status="FAILED", notes=row["notes"])
                 continue
@@ -418,7 +422,8 @@ def run_finalist_rounds(runner, out):
             measured = native["native_campaign"]["gpu_times_ms"]
             data["samples"].extend(measured)
             data["iterations"].extend(json.loads(row["iterations"]))
-            data["rounds"] += 1
+            for field in ("process_wall_s", "host_user_cpu_s", "host_system_cpu_s"):
+                data[field] += float(row[field])
 
     output_rows = []
     for data in per_case.values():
@@ -428,6 +433,8 @@ def run_finalist_rounds(runner, out):
             middle = stats["gpu_median_ms"]
             row.update(stats, samples=len(samples), iterations=json.dumps(data["iterations"]),
                        gpu_mad_ms=statistics.median(abs(v - middle) for v in samples))
+            for field in ("process_wall_s", "host_user_cpu_s", "host_system_cpu_s"):
+                row[field] = data[field]
         output_rows.append(row)
     with (out / "native-summary.csv").open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(output_rows[0]))

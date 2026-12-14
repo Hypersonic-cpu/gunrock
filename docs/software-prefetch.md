@@ -81,3 +81,77 @@ and local/shared-memory usage, and records theoretical occupancy. It does not
 execute a profiler or collect hardware counters. Cache hit rates, DRAM traffic,
 long-scoreboard stalls, eligible warps, and achieved occupancy cannot be inferred
 from native timings and are not reported as measured results.
+
+## Merge Path V2 on CUDA
+
+BFS, SSSP and PR accept `--advance=merge_path_v2`. The default is serial
+traversal with 128 threads per block, five merge items per thread and prefetch
+off. A merge item can be a row boundary or an edge. PR uses its original
+edge-parallel loop by default and switches to CSR graph traversal with
+`--advance=merge_path_v2`. The graph path consumes edges without an output
+frontier or a frontier-degree scan.
+
+| Flag | Values and use |
+|---|---|
+| `--schedule` | `serial`, `gp`, `spp`, `amac`, `imv` |
+| `--prefetch` | `off`, `hint`, `async_copy` |
+| `--prefetch-target` | `l1` or `l2` for read hints, default `l2` |
+| `--prefetch-scope` | `csr`, `state`, or `both`. Serial supports `csr` lookahead. |
+| `--schedule-storage` | `reg` or `shared`. Serial uses `reg`. IMV requires `shared`. |
+| `--threads-per-block` | 64, 128, 256 |
+| `--items-per-thread` | 5, 8, 11, 16, 32 |
+| `--group-size`, `--gp-order` | GP batch size and `split` or `interleaved` issue order |
+| `--pipeline-distance`, `--spp-stages` | SPP lead and two or three stages. The distance also sets the serial CSR hint lead. |
+| `--inflight` | AMAC records or IMV vector states |
+| `--vector-width` | IMV subgroup width 8, 16, or 32 |
+
+A launch supports up to eight slots per thread, including the IMV residual
+slot, and up to 48 KiB of shared memory per block. The configuration is
+printed and included in exported JSON. Existing `--swpf=none|gp|spp` flags
+remain valid. On V2, legacy GP uses interleaved issue order and legacy SPP
+uses three stages. Both use CSR plus application-state hints and retain
+the requested legacy target and distance. Use one flag interface per command.
+
+GP batches CSR loads. Its split issue order resolves all valid destinations
+before deriving dependent state hints. SPP pipelines CSR discovery, data
+loads and consumption with a bounded ring. AMAC interleaves per-record
+states and refills retired slots. These policies preserve each thread's
+consumption order. IMV buffers partial subgroups between merge-cursor
+discovery and CSR resolution, runs several vector states and drains the
+residual vector. An operator must explicitly allow edge reordering to
+use IMV. SSSP reads the current source distance only when it consumes an
+edge. PR can round differently when its atomic updates arrive in a
+different order.
+
+The `reg` buffer gives the compiler constant-index record selection. Check
+compiled local memory and spills for the selected kernel. The `shared`
+buffer stores each field as `field[slot][lane]` and omits unused BFS weights.
+`async_copy` uses CUDA pipeline intrinsics to transfer 4-byte CSR fields
+into shared storage for split GP. Each lane waits before reading its copy
+destinations. The matched `off` configuration stages synchronous CSR
+loads in the same layout. Atomic-target hints use L2 regardless of the
+read-hint target. The policies adapt the GPUDB-Prefetch artifact's
+slot-major staging and CUDA pipeline intrinsics to Gunrock's CSR edge
+stages. Reference implementation at
+[GPUDB-Prefetch 75fc452](https://github.com/DBGroup-SUSTech/GPUDB-Prefetch/tree/75fc452138e8c120467834ee9cd28b0480757399/include/join).
+
+```bash
+cmake --build build/sm86_debug --target bfs sssp pr --parallel 4
+profiling/run_on_idle_a40.sh build/sm86_debug/bin/bfs \
+  --market /data/Graph-Datasets/csr/roadNet-CA.csr --src 13331 \
+  --advance=merge_path_v2 --schedule=gp --group-size=4 --prefetch=off --validate
+profiling/run_on_idle_a40.sh build/sm86_debug/bin/pr \
+  --market /data/Graph-Datasets/csr/roadNet-CA.csr --advance=merge_path_v2 \
+  --schedule=gp --group-size=4 --schedule-storage=shared \
+  --prefetch=async_copy --validate
+```
+
+For staged experiments, invoke `profiling/tune_swpf_v2.py --stage A` through
+`--stage E` with the same new `--output-dir`. The driver uses
+`profiling/swpf_suite.yaml` for the graph definitions and BFS/SSSP source IDs
+and saves the exact candidate selection and dry-run plan before each stage.
+It supports `--budget=screen` for a narrower scheduling search. Wrap the
+whole campaign with `profiling/run_on_idle_a40.sh` to keep one GPU UUID.
+`--validate=small` exercises weighted fixtures with CPU references and
+`--validate=large` uses the study graphs. The driver records warmup and
+measured samples separately. Run `--report` to aggregate the recorded stages.

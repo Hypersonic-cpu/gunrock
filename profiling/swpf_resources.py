@@ -43,15 +43,112 @@ def driver():
     return cuda, max_threads.value
 
 
+def audit_v2(args, folder, cuda, max_threads):
+    rows = []
+    for app in ("bfs", "sssp", "pr"):
+        executable = (args.build_bin / app).resolve()
+        here = folder / app
+        here.mkdir()
+        subprocess.run([args.cuobjdump, "--extract-elf", "all", str(executable)],
+                       cwd=here, check=True, capture_output=True, text=True)
+        cubin = next(here.glob("*.sm_86.cubin"))
+        module = ct.c_void_p()
+        checked(cuda.cuModuleLoad(ct.byref(module), str(cubin).encode()))
+
+        def dump(mode, *options):
+            return subprocess.check_output([args.cuobjdump, mode, *options,
+                                            str(executable)], text=True)
+
+        usage = dump("--dump-resource-usage")
+        ptx = dump("--dump-ptx")
+        (here / "resource-usage.txt").write_text(usage)
+        entries = list(re.finditer(r"\.visible \.entry ([^\s(]+)", ptx))
+        functions = {m[1]: ptx[m.start():entries[i + 1].start()
+                     if i + 1 < len(entries) else len(ptx)]
+                     for i, m in enumerate(entries) if "merge_path_v2_kernel" in m[1]}
+        if not functions:
+            raise RuntimeError(f"no V2 kernels in {executable}")
+        with (here / "v2.ptx").open("w") as stream:
+            stream.write("\n".join(functions.values()))
+        sass = dump("--dump-sass", "--function", ",".join(functions))
+        (here / "v2.sass").write_text(sass)
+        sass_parts = re.split(r"Function\s*:\s*(\S+)", sass)
+        sass_bodies = dict(zip(sass_parts[1::2], sass_parts[2::2]))
+
+        for name, body in functions.items():
+            demangled = subprocess.check_output(["c++filt", name], text=True).strip()
+            enums = dict(re.findall(
+                r"\(gunrock::operators::(swpf_\w+)_t\)(\d+)", demangled))
+            policy = ("serial", "gp", "spp", "amac", "imv")[int(enums["swpf_algorithm"])]
+            mechanism = ("legacy", "off", "hint", "async_copy")[int(enums["swpf_mechanism"])]
+            target = ("l1", "l2")[int(enums["swpf_target"])]
+            scope = ("csr", "state", "both")[int(enums["swpf_scope"])]
+            storage = ("reg", "shared")[int(enums["swpf_storage"])]
+            variant = int(re.search(r"swpf_storage_t\)\d+, (\d+),", demangled)[1])
+            l1 = body.count("prefetch.global.L1")
+            l2 = body.count("prefetch.global.L2")
+            copies = body.count("cp.async.ca.shared.global")
+            sass_body = sass_bodies[name]
+            if mechanism == "off" and (l1 or l2 or "cp.async" in body or "LDGSTS" in sass_body):
+                raise RuntimeError(f"off variant issues prefetch: {name}")
+            if mechanism == "hint" and (not (l1 or l2) or (target == "l2" and l1)):
+                raise RuntimeError(f"incorrect PTX hint lowering: {name}")
+            if mechanism == "async_copy" and not (
+                    copies and "cp.async.wait" in body and "LDGSTS" in sass_body):
+                raise RuntimeError(f"missing hardware async pipeline: {name}")
+            function = ct.c_void_p()
+            checked(cuda.cuModuleGetFunction(ct.byref(function), module, name.encode()))
+            resources = {}
+            for field, attr in (("registers_per_thread", 4), ("static_shared_bytes", 1),
+                                ("local_bytes_per_thread", 3)):
+                value = ct.c_int()
+                checked(cuda.cuFuncGetAttribute(ct.byref(value), attr, function))
+                resources[field] = value.value
+            offsets = [int(pc, 16) for pc in re.findall(r"/\*([a-f0-9]{4,})\*/", sass_body)]
+            for threads in (64, 128, 256):
+                for items in (5, 8, 11, 16, 32):
+                    slots = args.slots if storage == "shared" else 0
+                    row_bytes = (threads * items + 1) * 4
+                    shared_bytes = row_bytes if not slots else (
+                        ((row_bytes + 15) // 16) * 16 +
+                        slots * threads * (16 if app == "bfs" else 20))
+                    if shared_bytes + resources["static_shared_bytes"] > 48 * 1024:
+                        continue
+                    blocks = ct.c_int()
+                    checked(cuda.cuOccupancyMaxActiveBlocksPerMultiprocessor(
+                        ct.byref(blocks), function, threads, shared_bytes))
+                    rows.append(dict(
+                        app=app, schedule=policy, prefetch=mechanism, target=target,
+                        scope=scope, storage=storage, variant=variant, threads=threads,
+                        items=items, assumed_shared_slots=slots, **resources,
+                        dynamic_shared_bytes=shared_bytes,
+                        active_blocks_per_sm=blocks.value,
+                        theoretical_occupancy=blocks.value * threads / max_threads,
+                        ptx_l1=l1, ptx_l2=l2, ptx_async_copies=copies,
+                        sass_code_bytes=max(offsets, default=-16) + 16, symbol=name))
+        checked(cuda.cuModuleUnload(module))
+    with (folder / "kernel-resources.csv").open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    print(f"Verified {len(set(row['symbol'] for row in rows))} V2 kernel variants")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-bin", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--cuobjdump", default="/usr/local/cuda/bin/cuobjdump")
+    parser.add_argument("--v2", action="store_true", help="audit Merge Path V2")
+    parser.add_argument("--slots", default=4, type=int, choices=range(1, 9),
+                        help="assumed number of shared slots for occupancy estimates")
     args = parser.parse_args()
     folder = args.output_dir.resolve()
     folder.mkdir(parents=True, exist_ok=True)
     cuda, max_threads = driver()
+    if args.v2:
+        return audit_v2(args, folder, cuda, max_threads)
     rows = []
     for app in ("bfs", "sssp", "bc"):
         executable = (args.build_bin / app).resolve()

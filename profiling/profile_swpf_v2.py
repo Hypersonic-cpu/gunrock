@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Profile validated V2 finalists and corrected serial on the selected A40."""
+
+import argparse
+import csv
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+
+from run_native_suite import REPO
+
+
+def run_logged(command, folder, name):
+    (folder / f"{name}.command").write_text(
+        "CUDA_VISIBLE_DEVICES=" + os.environ.get("CUDA_VISIBLE_DEVICES", "")
+        + " " + shlex.join(command) + "\n")
+    with (folder / f"{name}.log").open("w") as logfile:
+        result = subprocess.run(command, stdout=logfile, stderr=subprocess.STDOUT,
+                                check=False)
+    return result.returncode
+
+
+def options(cfg):
+    return [f"--{key.replace('_', '-')}={value}" for key, value in cfg.items()
+            if key not in {"advance", "slots"}]
+
+
+def read_trace(path):
+    with path.open() as stream:
+        result = list(csv.DictReader(stream))
+    if not result:
+        raise ValueError(f"empty CUDA trace: {path}")
+    return result
+
+
+def profile(args, app, graph, source, cfg, name):
+    folder = args.output_dir / app / graph / name
+    folder.mkdir(parents=True)
+    command = [str(args.build_bin / app), "--market", str(args.data_root / f"{graph}.csr"),
+               "--advance=merge_path_v2", *options(cfg)]
+    if app != "pr":
+        command.extend(("--src", source))
+    if run_logged([str(item) for item in [*command, "--validate"]],
+                  folder, "validation"):
+        return dict(app=app, graph=graph, variant=name, status="validation failed")
+    validation = (folder / "validation.log").read_text()
+    if not re.search(r"Number of errors\s*:\s*0\b", validation):
+        return dict(app=app, graph=graph, variant=name, status="CPU comparison failed")
+    report = folder / "trace"
+    if run_logged(["nsys", "profile", "--trace=cuda", "--sample=none",
+                   "--cpuctxsw=none", "-o", str(report), *command], folder, "nsys"):
+        return dict(app=app, graph=graph, variant=name, status="NSYS capture failed")
+    if run_logged(["nsys", "stats", "--report", "cuda_gpu_trace:mangled,cuda_gpu_kern_sum",
+                   "--format=csv", "--output", str(report), str(report) + ".nsys-rep"],
+                  folder, "nsys-stats"):
+        return dict(app=app, graph=graph, variant=name, status="NSYS export failed")
+    trace = read_trace(folder / "trace_cuda_gpu_trace_mangled.csv")
+    advance = [row for row in trace if "merge_path_v2_kernel" in row.get("Name", "")]
+    if not advance:
+        return dict(app=app, graph=graph, variant=name, status="no advance launches")
+    for i, row in enumerate(advance, 1):
+        row["advance_iteration"] = i
+    with (folder / "advance-launches.csv").open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(advance[0]))
+        writer.writeheader()
+        writer.writerows(advance)
+    durations = [int(row["Duration (ns)"]) for row in advance]
+    # PR spreads the full graph on every iteration. Match the second spread
+    # when available to keep the phase and graph work constant across variants.
+    ncu_status = "skipped"
+    if args.ncu and app == "pr" and graph == args.ncu_graph:
+        launch_skip = min(1, len(advance) - 1)
+        metrics = [
+            "smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct",
+            "smsp__warps_eligible.avg.per_cycle_active",
+            "smsp__issue_active.avg.pct_of_peak_sustained_active",
+            "sm__warps_active.avg.pct_of_peak_sustained_active",
+            "smsp__inst_executed.sum",
+            "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum",
+            "lts__t_sectors_op_read.sum",
+            "dram__bytes_read.sum", "dram__bytes_write.sum",
+            "l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum",
+            "l1tex__t_sectors_pipe_lsu_mem_local_op_ld.sum",
+        ]
+        metric_query = subprocess.check_output(
+            ["ncu", "--query-metrics", "--query-metrics-mode", "suffix"], text=True)
+        (folder / "ncu-metric-query.txt").write_text(metric_query)
+        supported = {line.split()[0] for line in metric_query.splitlines() if line.split()}
+        missing = [metric for metric in metrics if metric not in supported]
+        (folder / "ncu-unavailable-metrics.txt").write_text("\n".join(missing))
+        available = [metric for metric in metrics if metric in supported]
+        if available:
+            ncu_status = run_logged([
+                "ncu", "--replay-mode", "application", "--clock-control", "none",
+                "--cache-control", "none", "--kernel-name-base", "function",
+                "--kernel-name", "regex:merge_path_v2_kernel", "--launch-skip",
+                str(launch_skip), "--launch-count", "1", "--metrics", ",".join(available),
+                "--export", str(folder / "hotspot"), *command,
+            ], folder, "ncu")
+        else:
+            ncu_status = "no matching metrics"
+        (folder / "hotspot-provenance.json").write_text(json.dumps(
+            {"trace_launch": advance[launch_skip], "advance_iteration": launch_skip + 1,
+             "work": "all CSR edges", "ncu_status": ncu_status}, indent=2))
+
+    return dict(app=app, graph=graph, variant=name, status="OK",
+                advance_launches=len(advance), advance_total_ms=sum(durations) / 1e6,
+                ncu_status=ncu_status)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--campaign", required=True, type=Path)
+    parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument("--build-bin", type=Path, default=REPO / "build/sm86_debug/bin")
+    parser.add_argument("--data-root", type=Path, default=Path("/data/Graph-Datasets/csr"))
+    parser.add_argument("--ncu", action="store_true")
+    parser.add_argument("--ncu-graph", default="roadNet-CA")
+    args = parser.parse_args()
+    args.output_dir.mkdir(parents=True)
+    args.build_bin = args.build_bin.resolve()
+    configs = {}
+    for file, label in (("best_overall.csv", "best"), ("best_prefetch.csv", "prefetch"),
+                        ("best_schedule_only.csv", "schedule-only")):
+        with (args.campaign / file).open() as stream:
+            for row in csv.DictReader(stream):
+                key = tuple(row["case"].split("/"))
+                cfg = json.loads(row["v2_configuration"])
+                variants = configs.setdefault(key, {"serial": {}})
+                if (cfg.get("schedule"), cfg.get("prefetch"), cfg.get("threads_per_block"),
+                        cfg.get("items_per_thread")) == ("serial", "off", 128, 5):
+                    continue
+                if cfg not in variants.values():
+                    variants[label] = cfg
+    rows = []
+    for (app, graph, source), variants in sorted(configs.items()):
+        for name, cfg in variants.items():
+            row = profile(args, app, graph, source, cfg, name)
+            rows.append(row)
+            print(json.dumps(row), flush=True)
+            (args.output_dir / "profile-summary.json").write_text(json.dumps(rows, indent=2))
+    return int(any(row["status"] != "OK" for row in rows))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -6,11 +6,13 @@ import csv
 import datetime as dt
 import json
 import os
+import random
 import re
 import resource
 import shlex
 import shutil
 import statistics
+import struct
 import subprocess
 import time
 from dataclasses import dataclass, replace
@@ -30,6 +32,8 @@ SUMMARY_FIELDS = [
     "vertices", "csr_edges", "samples", "gpu_median_ms", "gpu_mean_ms",
     "gpu_stddev_ms", "gpu_min_ms", "gpu_max_ms", "host_user_cpu_s",
     "host_system_cpu_s", "process_wall_s", "status", "notes",
+    "variant", "v2_configuration", "first_run_ms", "gpu_mad_ms", "iterations",
+
 ]
 
 
@@ -67,8 +71,11 @@ class BenchmarkCase:
     swpf: str = "none"
     swpf_target: str = "l2"
     swpf_distance: int = 2
+    v2_config: tuple = ()
 
     def variant_name(self):
+        if self.v2_config:
+            return "_".join(f"{key}-{value}" for key, value in self.v2_config)
         if self.swpf == "none":
             return "none"
         return f"{self.swpf}-{self.swpf_target}-d{self.swpf_distance}"
@@ -181,6 +188,9 @@ class Suite:
     applications: tuple
     swpf_variants: tuple = ()
     binary_root: Path = None
+    v2_variants: tuple = ()
+    warmups: int = 0
+    seed: int = None
 
     @classmethod
     def load(cls, path):
@@ -238,6 +248,55 @@ class Suite:
                 replace(case, swpf=a, swpf_target=t, swpf_distance=d)
                 for case in app.cases for a, t, d in normalized
             )) for app in apps)
+        raw_v2 = raw.get("v2_variants", [])
+        if not isinstance(raw_v2, list) or (raw_v2 and normalized):
+            raise SuiteConfigError("v2_variants must be a list and exclude swpf_variants")
+        variant_keys = {
+            "schedule", "prefetch", "prefetch-target", "prefetch-scope",
+            "schedule-storage", "threads-per-block", "items-per-thread",
+            "group-size", "gp-order", "pipeline-distance", "spp-stages",
+            "inflight", "vector-width",
+        }
+        v2 = []
+        for config in raw_v2:
+            if not isinstance(config, dict) or not config or set(config) - variant_keys:
+                raise SuiteConfigError(f"invalid V2 variant keys: {config}")
+            if any(type(v) not in (str, int) or
+                   not re.fullmatch(r"[a-zA-Z0-9_]+", str(v)) for v in config.values()):
+                raise SuiteConfigError(f"invalid V2 argument value: {config}")
+            canonical = tuple(sorted(config.items()))
+            if canonical in v2:
+                raise SuiteConfigError(f"duplicate V2 variant: {config}")
+            v2.append(canonical)
+        if v2:
+            selection = raw.get("v2_selection")
+            if selection is not None and not isinstance(selection, dict):
+                raise SuiteConfigError("v2_selection must map app/graph/source to variant indices")
+
+            def selected(app, case):
+                if selection is None:
+                    return v2
+                key = f"{app.name}/{case.graph}/{case.source}"
+                indices = selection.get(key, [])
+                if (not isinstance(indices, list) or
+                        any(type(i) is not int or not 0 <= i < len(v2) for i in indices) or
+                        len(indices) != len(set(indices))):
+                    raise SuiteConfigError(f"invalid variant selection for {key}")
+                return [v2[i] for i in indices]
+
+            if any(app.effective_load_balance() != "merge_path_v2" or
+                   app.repeat_mode != "runs_in_one_process" for app in apps):
+                raise SuiteConfigError("V2 variants require merge_path_v2 and runs_in_one_process")
+            apps = tuple(replace(app, cases=tuple(
+                replace(case, v2_config=config)
+                for case in app.cases for config in selected(app, case)
+            )) for app in apps)
+        warmups = raw.get("warmups", 0)
+        seed = raw.get("seed")
+        if type(warmups) is not int or warmups < 0 or (seed is not None and type(seed) is not int):
+            raise SuiteConfigError("warmups must be nonnegative and seed must be an integer")
+        if warmups and any(app.repeat_mode != "runs_in_one_process" for app in apps):
+            raise SuiteConfigError("warmups require runs_in_one_process")
         binary_root = raw.get("binary_root")
         if binary_root is not None:
             if not isinstance(binary_root, str) or not binary_root:
@@ -246,10 +305,13 @@ class Suite:
             if not binary_root.is_absolute():
                 binary_root = (path.parent / binary_root).resolve()
         return cls(path, runs, tuple(policies), graphs, apps,
-                   tuple(normalized), binary_root)
+                   tuple(normalized), binary_root, tuple(v2), warmups, seed)
 
     def cases(self):
-        return [(app, case) for app in self.applications for case in app.cases]
+        cases = [(app, case) for app in self.applications for case in app.cases]
+        if self.seed is not None:
+            random.Random(self.seed).shuffle(cases)
+        return cases
 
     def graph(self, name):
         return next(graph for graph in self.graphs if graph.name == name)
@@ -273,7 +335,7 @@ class NativeRunner:
 
     def case_dir(self, app, case):
         folder = self.root / "full-suite" / "gunrock-v2" / app.name / case.graph / f"src-{case.source}"
-        if self.suite.swpf_variants:
+        if self.suite.swpf_variants or case.v2_config:
             folder = folder / case.variant_name()
         return folder / "native"
 
@@ -288,26 +350,36 @@ class NativeRunner:
             "swpf_target": case.swpf_target,
             "swpf_distance": case.swpf_distance,
             "source": case.source,
-            "runs": self.suite.runs,
+            "runs": self.suite.runs + self.suite.warmups,
             "output_dir": str(folder),
             "reduce": str(case.reduce_all_triangles).lower(),
         }
 
     def command_for(self, app, case, folder):
-        return app.command(self.build_bin / app.name, self.values_for(app, case, folder))
+        command = app.command(self.build_bin / app.name, self.values_for(app, case, folder))
+        command.extend(f"--{key}={value}" for key, value in case.v2_config)
+        return command
 
     def render_command(self, command):
         return "CUDA_VISIBLE_DEVICES=" + self.device + " " + shlex.join(command)
 
     def preflight(self):
         missing = []
-        for app, case in self.suite.cases():
+        for app, case in {(app.name, case.graph): (app, case)
+                          for app, case in self.suite.cases()}.values():
             executable = self.build_bin / app.name
             matrix = self.input_path(case)
             if not executable.is_file() or not os.access(executable, os.X_OK):
                 missing.append(f"executable: {executable}")
             if not matrix.is_file():
                 missing.append(f"matrix: {matrix}")
+            elif case.v2_config and matrix.suffix == ".csr":
+                with matrix.open("rb") as stream:
+                    header = stream.read(12)
+                graph = self.suite.graph(case.graph)
+                expected = (graph.vertices, graph.vertices, graph.csr_edges)
+                if len(header) != 12 or struct.unpack("<iii", header) != expected:
+                    missing.append(f"{matrix}: header differs from {expected}")
         if missing:
             raise SuiteConfigError("required benchmark inputs are missing:\n  " + "\n  ".join(missing))
 
@@ -328,6 +400,7 @@ class NativeRunner:
                 "application": app.name,
                 "graph": case.graph,
                 "source": case.source,
+                "variant": dict(case.v2_config),
                 "swpf": case.swpf,
                 "swpf_target": case.swpf_target,
                 "swpf_distance": case.swpf_distance,
@@ -342,6 +415,8 @@ class NativeRunner:
             "suite_config": str(self.suite.path),
             "runs": self.suite.runs,
             "selected_applications": [app.name for app in self.suite.applications],
+            "warmups": self.suite.warmups,
+            "seed": self.suite.seed,
             "cases": plan_cases,
             "commands_executed": False,
         }
@@ -399,6 +474,7 @@ class NativeRunner:
         result_file = folder / "native.json"
         command = self.command_for(app, case, folder)
         samples, host_user, host_system, wall_total = [], 0.0, 0.0, 0.0
+        first_run, iterations, effective = "", [], {}
 
         if app.repeat_mode == "runs_in_one_process":
             (folder / "command.txt").write_text(self.render_command(command) + "\n", encoding="utf-8")
@@ -410,8 +486,18 @@ class NativeRunner:
                 raise RuntimeError(f"{app.name} did not write native.json")
             native = json.loads(result_file.read_text(encoding="utf-8"))
             samples = [float(value) for value in native.get("process_times", [])]
-            if len(samples) != self.suite.runs:
-                raise RuntimeError(f"expected {self.suite.runs} timing samples, got {len(samples)}")
+            expected_runs = self.suite.runs + self.suite.warmups
+            if len(samples) != expected_runs:
+                raise RuntimeError(f"expected {expected_runs} timing samples, got {len(samples)}")
+            first_run = samples[0]
+            warmup_times = samples[:self.suite.warmups]
+            samples = samples[self.suite.warmups:]
+            configuration = native.get("advance_configuration", {})
+            effective = configuration.get("effective", {})
+            if case.v2_config and not effective:
+                raise RuntimeError("missing effective V2 configuration")
+            iterations = configuration.get("iterations", native.get("search_depths", []))
+            iterations = iterations[self.suite.warmups:]
             vertices = int(native.get("num_vertices", -1))
             edges = int(native.get("num_edges", -1))
             graph = self.suite.graph(case.graph)
@@ -426,6 +512,8 @@ class NativeRunner:
                 "swpf_target": case.swpf_target,
                 "swpf_distance": case.swpf_distance,
                 "gpu_times_ms": samples,
+                "warmup_times_ms": warmup_times,
+                "requested_v2_configuration": dict(case.v2_config),
                 "load_balance_requested": app.requested_load_balance(),
                 "load_balance_effective": app.effective_load_balance(),
                 "gpu_time_source": "CUDA events around each algorithm run",
@@ -503,11 +591,16 @@ class NativeRunner:
                 value == 0 for value in totals if value is not None
             ):
                 note = "triangle total reported as 0"
+        middle = statistics.median(samples)
         values = {
             **self.timing_stats(samples),
             "samples": len(samples),
             "vertices": self.suite.graph(case.graph).vertices,
             "csr_edges": self.suite.graph(case.graph).csr_edges,
+            "first_run_ms": first_run,
+            "gpu_mad_ms": statistics.median(abs(v - middle) for v in samples),
+            "iterations": iterations,
+            "v2_configuration": effective,
             "host_user_cpu_s": host_user,
             "host_system_cpu_s": host_system,
             "process_wall_s": wall_total,
@@ -540,6 +633,11 @@ class NativeRunner:
             "process_wall_s": values.get("process_wall_s", ""),
             "status": status,
             "notes": notes.replace("|", "/"),
+            "variant": case.variant_name(),
+            "v2_configuration": json.dumps(values.get("v2_configuration", {}), sort_keys=True),
+            "first_run_ms": values.get("first_run_ms", ""),
+            "gpu_mad_ms": values.get("gpu_mad_ms", ""),
+            "iterations": json.dumps(values.get("iterations", [])),
         }
         self.rows.append(row)
         self.write_summary()
@@ -705,7 +803,7 @@ def main():
              "(default: GUNROCK_BUILD_BIN or <repo>/build/bin)",
     )
     parser.add_argument("--cuda-home", type=Path, default=Path("/usr/local/cuda-12.6"))
-    parser.add_argument("--device", default="0", help="CUDA_VISIBLE_DEVICES value")
+    parser.add_argument("--device", default=os.environ.get("CUDA_VISIBLE_DEVICES", "0"), help="CUDA_VISIBLE_DEVICES value")
     parser.add_argument("--dry-run", action="store_true",
                         help="write commands and output paths without executing benchmarks")
     args = parser.parse_args()

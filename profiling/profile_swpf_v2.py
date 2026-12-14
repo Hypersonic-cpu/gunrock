@@ -13,13 +13,14 @@ import subprocess
 from run_native_suite import REPO
 
 
-def run_logged(command, folder, name):
+def run_logged(command, folder, name, env=None):
     (folder / f"{name}.command").write_text(
         "CUDA_VISIBLE_DEVICES=" + os.environ.get("CUDA_VISIBLE_DEVICES", "")
+        + (" GUNROCK_V2_REPORT_WORK=1" if env else "")
         + " " + shlex.join(command) + "\n")
     with (folder / f"{name}.log").open("w") as logfile:
         result = subprocess.run(command, stdout=logfile, stderr=subprocess.STDOUT,
-                                check=False)
+                                env=env, check=False)
     return result.returncode
 
 
@@ -50,8 +51,9 @@ def profile(args, app, graph, source, cfg, name):
     if not re.search(r"Number of errors\s*:\s*0\b", validation):
         return dict(app=app, graph=graph, variant=name, status="CPU comparison failed")
     report = folder / "trace"
+    trace_env = dict(os.environ, GUNROCK_V2_REPORT_WORK="1")
     if run_logged(["nsys", "profile", "--trace=cuda", "--sample=none",
-                   "--cpuctxsw=none", "-o", str(report), *command], folder, "nsys"):
+                   "--cpuctxsw=none", "-o", str(report), *command], folder, "nsys", trace_env):
         return dict(app=app, graph=graph, variant=name, status="NSYS capture failed")
     if run_logged(["nsys", "stats", "--report", "cuda_gpu_trace:mangled,cuda_gpu_kern_sum",
                    "--format=csv", "--output", str(report), str(report) + ".nsys-rep"],
@@ -61,8 +63,16 @@ def profile(args, app, graph, source, cfg, name):
     advance = [row for row in trace if "merge_path_v2_kernel" in row.get("Name", "")]
     if not advance:
         return dict(app=app, graph=graph, variant=name, status="no advance launches")
-    for i, row in enumerate(advance, 1):
-        row["advance_iteration"] = i
+    work = [
+        (i, int(rows), int(edges)) for i, (rows, edges) in enumerate(
+            re.findall(r"V2 work rows=(\d+) edges=(\d+)", (folder / "nsys.log").read_text()), 1)
+        if int(edges)
+    ]
+    if len(work) != len(advance):
+        return dict(app=app, graph=graph, variant=name, status="trace/work count mismatch",
+                    trace_launches=len(advance), reported_launches=len(work))
+    for row, (iteration, frontier_rows, edges) in zip(advance, work):
+        row.update(advance_iteration=iteration, frontier_rows=frontier_rows, edge_occurrences=edges)
     with (folder / "advance-launches.csv").open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(advance[0]))
         writer.writeheader()
@@ -103,12 +113,25 @@ def profile(args, app, graph, source, cfg, name):
         else:
             ncu_status = "no matching metrics"
         (folder / "hotspot-provenance.json").write_text(json.dumps(
-            {"trace_launch": advance[launch_skip], "advance_iteration": launch_skip + 1,
+            {"trace_launch": advance[launch_skip],
              "work": "all CSR edges", "ncu_status": ncu_status}, indent=2))
 
+    start = int(advance[0]["Start (ns)"])
+    end = int(advance[-1]["Start (ns)"]) + durations[-1]
+    phase_ns = {"advance": 0, "scan": 0, "filter": 0, "other": 0}
+    for row in trace:
+        if not row.get("GrdX") or not start <= int(row["Start (ns)"]) < end:
+            continue
+        kernel = row["Name"].lower()
+        phase = ("advance" if "merge_path_v2_kernel" in kernel else
+                 "scan" if "scan" in kernel else
+                 "filter" if "bypass" in kernel or "select" in kernel else "other")
+        phase_ns[phase] += int(row["Duration (ns)"])
     return dict(app=app, graph=graph, variant=name, status="OK",
                 advance_launches=len(advance), advance_total_ms=sum(durations) / 1e6,
-                ncu_status=ncu_status)
+                edge_occurrences=sum(edges for _, _, edges in work),
+                gpu_kernel_ms_by_phase={phase: ns / 1e6 for phase, ns in phase_ns.items()},
+                trace_advance_window_ms=(end - start) / 1e6, ncu_status=ncu_status)
 
 
 def main():

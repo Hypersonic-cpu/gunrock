@@ -25,7 +25,7 @@ __device__ __forceinline__ void prefetch_read(const void* ptr) {
     prefetch_l2(ptr);
 }
 
-// Global atomic operations always access L2, independent of the read target.
+// Use L2 hints for atomic destinations, independent of the read target.
 __device__ __forceinline__ void prefetch_atomic_target(const void* ptr) {
   prefetch_l2(ptr);
 }

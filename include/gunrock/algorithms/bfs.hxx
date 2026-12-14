@@ -26,6 +26,7 @@ struct param_t {
 
 template <typename vertex_t>
 struct result_t {
+  int* iterations = nullptr;
   vertex_t* distances;
   vertex_t* predecessors;  /// @todo: implement this.
   result_t(vertex_t* _distances, vertex_t* _predecessors)
@@ -183,7 +184,10 @@ float run(graph_t& G,
   problem.reset();
 
   enactor_type enactor(&problem, context);
-  return enactor.enact();
+  const auto elapsed = enactor.enact();
+  if (result.iterations)
+    *result.iterations = enactor.iteration;
+  return elapsed;
 }
 
 /**

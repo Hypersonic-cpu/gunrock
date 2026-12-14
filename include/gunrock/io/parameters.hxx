@@ -162,6 +162,8 @@ struct parameters_t {
 
     if (result.count("num_runs") == 1) {
       num_runs = result["num_runs"].as<int>();
+      if (num_runs < 1)
+        fail("--num_runs must be positive");
     }
 
     if (result.count("tag") == 1) {
@@ -322,6 +324,7 @@ struct parameters_t {
         fail("group size or inflight count exceeds items-per-thread");
     }
     if (v2) {
+      swpf.report_work = std::getenv("GUNROCK_V2_REPORT_WORK") != nullptr;
       const auto effective = resolve_v2(swpf);
       if (const auto* reason = v2_configuration_error(effective))
         fail(reason);
@@ -357,9 +360,12 @@ struct parameters_t {
             effective.mechanism == swpf_mechanism_t::hint)
           v2_config["pipeline_distance"] = effective.distance;
       }
-      v2_config = {{"requested", {{"interface", legacy ? "legacy" : modern ? "v2" : "default"},
-                                   {"distance", swpf.distance}}},
-                   {"effective", v2_config}};
+      const auto requested = requested_v2_flags(result);
+      v2_config = {
+          {"requested", {{"interface", legacy ? "legacy" : modern ? "v2" : "default"},
+                         {"flags", requested}, {"distance", swpf.distance}}},
+          {"effective", v2_config}};
+
       std::cout << "V2 configuration " << v2_config.dump() << '\n';
     }
 
@@ -388,6 +394,22 @@ struct parameters_t {
     if (result.count("uniquify_percent") == 1) {
       uniquify_percent = result["uniquify_percent"].as<float>();
     }
+  }
+
+  static nlohmann::json requested_v2_flags(const cxxopts::ParseResult& result) {
+    auto flags = nlohmann::json::object();
+    for (const auto* flag : {"advance", "advance_load_balance", "swpf",
+                             "swpf-target", "swpf-distance", "schedule",
+                             "prefetch", "prefetch-target", "prefetch-scope",
+                             "schedule-storage", "gp-order"})
+      if (result.count(flag))
+        flags[flag] = result[flag].as<std::string>();
+    for (const auto* flag : {"threads-per-block", "items-per-thread", "group-size",
+                             "pipeline-distance", "spp-stages", "inflight",
+                             "vector-width"})
+      if (result.count(flag))
+        flags[flag] = result[flag].as<int>();
+    return flags;
   }
 
   /**

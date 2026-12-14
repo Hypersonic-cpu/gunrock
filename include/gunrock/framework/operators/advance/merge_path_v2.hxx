@@ -11,7 +11,7 @@
 
 #pragma once
 
-#include <cassert>
+#include <iostream>
 
 #include <gunrock/util/math.hxx>
 #include <gunrock/cuda/context.hxx>
@@ -305,6 +305,10 @@ struct launcher_t {
   }
 
   void async_copy() const {
+#if defined(SM_TARGET) && SM_TARGET < 80
+    error::throw_if_exception(hipErrorInvalidValue,
+                             "async CSR staging requires SM80 or newer");
+#else
     if constexpr (sizeof(typename graph_t::vertex_type) == 4 &&
                   (!state_prefetch_t::uses_edge_weights || sizeof(weight_t) == 4)) {
       run<swpf_algorithm_t::gp, swpf_mechanism_t::async_copy, swpf_target_t::l2,
@@ -313,6 +317,7 @@ struct launcher_t {
       error::throw_if_exception(hipErrorInvalidValue,
                                "async CSR staging requires 4-byte fields");
     }
+#endif
   }
 };
 
@@ -360,6 +365,8 @@ void execute(graph_t& G,
     output->set_number_of_elements(atoms);
     output_data = output->data();
   }
+  if (options.report_work)
+    std::cout << "V2 work rows=" << elements << " edges=" << atoms << '\n';
   if (atoms == 0)
     return;
 

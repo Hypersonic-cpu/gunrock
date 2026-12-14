@@ -174,8 +174,6 @@ struct enactor_t : gunrock::enactor_t<problem_t> {
         G, spread_edge, context);
   }
 
-  int get_iteration() const { return this->iteration; }
-
   virtual bool is_converged(gcuda::multi_context_t& context) override {
     if (this->iteration == 0)
       return false;
@@ -241,7 +239,7 @@ float run(graph_t& G,
   enactor_type enactor(&problem, context, props);
   const auto elapsed = enactor.enact();
   if (result.iterations)
-    *result.iterations = enactor.get_iteration();
+    *result.iterations = enactor.iteration;
   return elapsed;
 }
 

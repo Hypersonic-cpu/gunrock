@@ -73,6 +73,7 @@ void test_sssp(int num_arguments, char** argument_array) {
 
   size_t n_runs = source_vect.size();
   std::vector<float> run_times;
+  std::vector<int> iterations(n_runs);
 
   auto benchmark_metrics = std::vector<benchmark::host_benchmark_t>(n_runs);
   for (int i = 0; i < n_runs; i++) {
@@ -87,6 +88,7 @@ void test_sssp(int num_arguments, char** argument_array) {
     gunrock::sssp::result_t<vertex_t, weight_t> result(
         distances.data().get(), predecessors.data().get(), n_vertices);
 
+    result.iterations = &iterations[i];
     run_times.push_back(gunrock::sssp::run(G, param, result, context));
 
     benchmark::host_benchmark_t metrics = benchmark::EXTRACT();
@@ -97,6 +99,9 @@ void test_sssp(int num_arguments, char** argument_array) {
     // Synchronize after each run to ensure all operations complete
     context->get_context(0)->synchronize();
   }
+
+  if (!arguments.v2_config.is_null())
+    arguments.v2_config["iterations"] = iterations;
 
   // Export metrics
   if (arguments.export_metrics) {

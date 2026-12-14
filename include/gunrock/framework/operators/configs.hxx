@@ -70,6 +70,7 @@ struct swpf_options_t {
   int spp_stages = 3;
   int vector_width = 32;
   bool gp_interleaved = false;
+  bool report_work = false;
 };
 
 inline constexpr int swpf_v2_max_slots = 8;

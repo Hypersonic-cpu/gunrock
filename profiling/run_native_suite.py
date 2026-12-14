@@ -332,6 +332,7 @@ class NativeRunner:
         self.env["PATH"] = str(self.cuda_home / "bin") + os.pathsep + self.env.get("PATH", "")
         self.env["LD_LIBRARY_PATH"] = str(self.cuda_home / "lib64") + os.pathsep + self.env.get("LD_LIBRARY_PATH", "")
         self.env.pop("GUNROCK_PROFILE_NVTX", None)
+        self.env.pop("GUNROCK_V2_REPORT_WORK", None)
 
     def case_dir(self, app, case):
         folder = self.root / "full-suite" / "gunrock-v2" / app.name / case.graph / f"src-{case.source}"

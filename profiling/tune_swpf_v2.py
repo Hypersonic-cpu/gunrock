@@ -204,21 +204,24 @@ def key_for(app, graph, source):
 def load_history(folder, through):
     history = {}
     for stage in through:
-        here = folder / stage / "native-summary.csv"
-        if not here.exists():
-            continue
-        with here.open() as stream:
-            for row in csv.DictReader(stream):
-                if row["status"] != "OK":
-                    continue
-                cfg = json.loads(row["v2_configuration"])
-                # Record keys in the same shape as CLI arguments.
-                requested = {key.replace("_", "-"): v for key, v in cfg.items()
-                             if key not in {"slots", "advance"}}
-                row["requested"] = requested
-                row["stage"] = stage
-                key = key_for(row["benchmark"], row["graph"], row["source"])
-                history.setdefault(key, []).append(row)
+        rows_by_case = {}
+        # A repair run supersedes original rows by exact case and variant.
+        for name in (stage, stage + "-repair"):
+            here = folder / name / "native-summary.csv"
+            if not here.exists():
+                continue
+            with here.open() as stream:
+                for row in csv.DictReader(stream):
+                    key = key_for(row["benchmark"], row["graph"], row["source"])
+                    rows_by_case[key, row["variant"]] = row
+        for (key, _), row in rows_by_case.items():
+            if row["status"] != "OK":
+                continue
+            cfg = json.loads(row["v2_configuration"])
+            row["requested"] = {k.replace("_", "-"): v for k, v in cfg.items()
+                                if k not in {"slots", "advance"}}
+            row["stage"] = stage
+            history.setdefault(key, []).append(row)
     return history
 
 

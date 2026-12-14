@@ -137,7 +137,7 @@ TEST(operators_advance, merge_path_v2_frontier_edge_occurrences) {
                  thrust::device_pointer_cast(input.data()));
     thrust::device_vector<int> segments, visits(columns.size());
     gcuda::multi_context_t context(0);
-    const count_merge_path_edges_t<decltype(graph)> visit{graph, visits.data().get()};
+    count_merge_path_edges_t<decltype(graph)> visit{graph, visits.data().get()};
 
     std::vector<int> expected_output;
     std::vector<int> expected_visits(columns.size());
@@ -178,6 +178,24 @@ TEST(operators_advance, merge_path_v2_frontier_edge_occurrences) {
     const thrust::host_vector<int> graph_visits(visits);
     for (int count : graph_visits)
       EXPECT_EQ(count, 1);
+
+    if (long_degree == 1288) {
+      // Three tiles across a 2x2 grid leave one padded block to return early.
+      thrust::fill(visits.begin(), visits.end(), 0);
+      swpf_options_t options;
+      auto device_context = context.get_context(0);
+      advance::merge_path_v2::launcher_t<
+          advance_io_type_t::graph, advance_io_type_t::none, decltype(graph),
+          decltype(visit), int, advance::swpf::no_state_prefetch_t>
+          launch{graph, visit, nullptr, nullptr, graph.get_row_offsets() + 1,
+                 vertices, columns.size(), 3, options, dim3(2, 2),
+                 *device_context, {}};
+      launch.template run<swpf_algorithm_t::none, swpf_mechanism_t::off,
+                          swpf_target_t::l2, swpf_scope_t::csr,
+                          swpf_storage_t::reg, 0>();
+      device_context->synchronize();
+      EXPECT_EQ(thrust::host_vector<int>(visits), graph_visits);
+    }
   }
 }
 

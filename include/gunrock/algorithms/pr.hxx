@@ -29,6 +29,7 @@ struct param_t {
 template <typename weight_t>
 struct result_t {
   weight_t* p;
+  int* iterations = nullptr;
   result_t(weight_t* _p) : p(_p) {}
 };
 
@@ -137,37 +138,43 @@ struct enactor_t : gunrock::enactor_t<problem_t> {
     // thrust::fill_n(policy,
     //   p, n_vertices, (1 - alpha) / n_vertices);
     // <<
-    auto spread_coo_op = [=] __host__ __device__(edge_t const& e) -> void {
-      auto src = G.get_source_vertex(e);
-      auto dst = G.get_destination_vertex(e);
-      weight_t weight = G.get_edge_weight(e);
-      weight_t update = plast[src] * iweights[src] * weight;
-      math::atomic::add(p + dst, update);
+    auto spread = [=] __host__ __device__(vertex_t src, vertex_t dst,
+                                          edge_t, weight_t weight) {
+      math::atomic::add(p + dst, plast[src] * iweights[src] * weight);
+      return false;
     };
 
-    operators::parallel_for::execute<operators::parallel_for_each_t::edge>(
-        G,              // graph
-        spread_coo_op,  // lambda function
-        context         // context
-    );
+    if (P->param.options.advance_load_balance ==
+        operators::load_balance_t::merge_path_v2) {
+#if __HIP_PLATFORM_NVIDIA__
+      using graph_t = decltype(G);
+      if constexpr (std::is_base_of_v<typename graph_t::graph_csr_view_t,
+                                      graph_t>) {
+        operators::advance::execute<operators::load_balance_t::merge_path_v2,
+                                    operators::advance_direction_t::forward,
+                                    operators::advance_io_type_t::graph,
+                                    operators::advance_io_type_t::none>(
+            G, E, spread, context, false, P->param.options.swpf,
+            operators::advance::swpf::pr_state_prefetch_t<weight_t>{plast, iweights, p});
+        return;
+      } else {
+        error::throw_if_exception(hipErrorInvalidValue, "PR V2 requires CSR");
+      }
+#else
+      error::throw_if_exception(hipErrorInvalidValue,
+                               "PR V2 requires the NVIDIA backend");
+#endif
+    }
 
-    // -- OR --
-    // You can do the following with advance operator instead:
-    // auto spread_op = [=] __host__ __device__(
-    //                      vertex_t const& src, vertex_t const& dst,
-    //                      edge_t const& edge, weight_t const& weight) -> bool
-    // {
-    //   weight_t update = plast[src] * iweights[src] * weight;
-    //   math::atomic::add(p + dst, update);
-    //   return false;
-    // };
-    // operators::advance::execute<operators::load_balance_t::block_mapped,
-    //                             operators::advance_direction_t::forward,
-    //                             operators::advance_io_type_t::graph,
-    //                             operators::advance_io_type_t::none>(
-    //     G, E, spread_op, context);
-    // <<
+    auto spread_edge = [=] __host__ __device__(edge_t e) {
+      spread(G.get_source_vertex(e), G.get_destination_vertex(e), e,
+             G.get_edge_weight(e));
+    };
+    operators::parallel_for::execute<operators::parallel_for_each_t::edge>(
+        G, spread_edge, context);
   }
+
+  int get_iteration() const { return this->iteration; }
 
   virtual bool is_converged(gcuda::multi_context_t& context) override {
     if (this->iteration == 0)
@@ -232,7 +239,10 @@ float run(graph_t& G,
   props.self_manage_frontiers = true;
 
   enactor_type enactor(&problem, context, props);
-  return enactor.enact();
+  const auto elapsed = enactor.enact();
+  if (result.iterations)
+    *result.iterations = enactor.get_iteration();
+  return elapsed;
 }
 
 /**

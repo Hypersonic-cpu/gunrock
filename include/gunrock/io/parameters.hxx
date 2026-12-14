@@ -1,4 +1,5 @@
 #include <cxxopts.hpp>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <algorithm>
 #include <cstdlib>
@@ -28,6 +29,7 @@ struct parameters_t {
   bool binary = false;
 
   operators::swpf_options_t swpf;
+  nlohmann::json v2_config;
 
   // Operator configuration parameters
   operators::load_balance_t advance_load_balance =
@@ -75,6 +77,32 @@ struct parameters_t {
             cxxopts::value<std::string>()->default_value("l2"))(
             "swpf-distance", "Software prefetch lookahead (1, 2, 4, 8)",
             cxxopts::value<std::string>()->default_value("2"))(
+            "schedule", "V2 scheduling policy (serial, gp, spp, amac, imv)",
+            cxxopts::value<std::string>())(
+            "prefetch", "V2 prefetch mechanism (off, hint, async_copy)",
+            cxxopts::value<std::string>())(
+            "prefetch-target", "V2 hint cache (l1, l2)",
+            cxxopts::value<std::string>())(
+            "prefetch-scope", "V2 hint scope (csr, state, both)",
+            cxxopts::value<std::string>())(
+            "schedule-storage", "V2 state storage (reg, shared)",
+            cxxopts::value<std::string>())(
+            "threads-per-block", "V2 threads per CTA (64, 128, 256)",
+            cxxopts::value<int>())(
+            "items-per-thread", "V2 merge items per thread (5, 8, 11, 16, 32)",
+            cxxopts::value<int>())(
+            "group-size", "GP group size",
+            cxxopts::value<int>())(
+            "gp-order", "GP hint order (split, interleaved)",
+            cxxopts::value<std::string>())(
+            "pipeline-distance", "SPP or serial hint lead",
+            cxxopts::value<int>())(
+            "spp-stages", "SPP stages (2, 3)",
+            cxxopts::value<int>())(
+            "inflight", "AMAC live records or IMV live vectors",
+            cxxopts::value<int>())(
+            "vector-width", "IMV subgroup width (8, 16, 32)",
+            cxxopts::value<int>())(
             "filter_algorithm",
             "Filter algorithm (remove, predicated, compact, bypass)",
             cxxopts::value<std::string>())               // filter algorithm
@@ -102,6 +130,8 @@ struct parameters_t {
       options.add_options()("n,num_runs", "Number of runs",
                             cxxopts::value<int>());  // runs
     }
+    if (algorithm == "Page Rank")
+      options.add_options()("validate", "CPU validation");
 
     // Parse command line arguments
     auto result = options.parse(argc, argv);
@@ -184,14 +214,153 @@ struct parameters_t {
         distance_name != "8")
       fail("--swpf-distance must be 1, 2, 4, or 8");
     swpf.distance = std::stoi(distance_name);
-    if (swpf.algorithm != operators::swpf_algorithm_t::none) {
+    using namespace operators;
+    const bool legacy =
+        result.count("swpf") || result.count("swpf-target") ||
+        result.count("swpf-distance");
+    const bool modern = result.count("schedule") || result.count("prefetch") ||
+        result.count("prefetch-target") || result.count("prefetch-scope") ||
+        result.count("schedule-storage") || result.count("threads-per-block") ||
+        result.count("items-per-thread") || result.count("group-size") ||
+        result.count("gp-order") || result.count("pipeline-distance") ||
+        result.count("spp-stages") || result.count("inflight") ||
+        result.count("vector-width");
+    const bool v2 = advance_load_balance == load_balance_t::merge_path_v2;
+    const bool graph_apps = algorithm == "Breadth First Search" ||
+        algorithm == "Single Source Shortest Path" || algorithm == "Page Rank";
+
+    if (modern && legacy)
+      fail("use either --swpf flags or the V2 scheduling and prefetch flags");
+    if (modern && !v2)
+      fail("V2 scheduling and prefetch flags require --advance=merge_path_v2");
+    if (v2 && !graph_apps && (modern || swpf.algorithm != swpf_algorithm_t::none))
+      fail("V2 scheduling is available for bfs, sssp and pr");
+#if !__HIP_PLATFORM_NVIDIA__
+    if (v2)
+      fail("merge_path_v2 requires the NVIDIA backend");
+#endif
+    if (!v2 && swpf.algorithm != swpf_algorithm_t::none) {
       if (algorithm != "Breadth First Search" &&
           algorithm != "Single Source Shortest Path" &&
           algorithm != "Betweenness Centrality")
-        fail("software prefetch is supported only by bfs, sssp, and bc");
+        fail("legacy software prefetch is available for bfs, sssp and bc");
       if (algorithm != "Betweenness Centrality" &&
-          advance_load_balance != operators::load_balance_t::merge_path)
-        fail("software prefetch requires --advance=merge_path");
+          advance_load_balance != load_balance_t::merge_path)
+        fail("legacy software prefetch requires --advance=merge_path");
+    }
+
+    if (modern) {
+      auto string_arg = [&](const char* name, const char* fallback) {
+        return result.count(name) ? result[name].as<std::string>() : fallback;
+      };
+      const auto policy = string_arg("schedule", "serial");
+      if (policy == "gp")
+        swpf.algorithm = swpf_algorithm_t::gp;
+      else if (policy == "spp")
+        swpf.algorithm = swpf_algorithm_t::spp;
+      else if (policy == "amac")
+        swpf.algorithm = swpf_algorithm_t::amac;
+      else if (policy == "imv")
+        swpf.algorithm = swpf_algorithm_t::imv;
+      else if (policy != "serial")
+        fail("unknown --schedule " + policy);
+
+      const auto mechanism = string_arg("prefetch", "off");
+      if (mechanism == "off")
+        swpf.mechanism = swpf_mechanism_t::off;
+      else if (mechanism == "hint")
+        swpf.mechanism = swpf_mechanism_t::hint;
+      else if (mechanism == "async_copy")
+        swpf.mechanism = swpf_mechanism_t::async_copy;
+      else
+        fail("unknown --prefetch " + mechanism);
+      if (mechanism != "hint" &&
+          (result.count("prefetch-target") || result.count("prefetch-scope")))
+        fail("--prefetch-target and --prefetch-scope require --prefetch=hint");
+
+      const auto target = string_arg("prefetch-target", "l2");
+      if (target != "l1" && target != "l2")
+        fail("--prefetch-target must be l1 or l2");
+      swpf.target = target == "l1" ? swpf_target_t::l1 : swpf_target_t::l2;
+      const auto scope = string_arg("prefetch-scope", policy == "serial" ? "csr" : "both");
+      if (scope == "csr")
+        swpf.scope = swpf_scope_t::csr;
+      else if (scope == "state")
+        swpf.scope = swpf_scope_t::state;
+      else if (scope != "both")
+        fail("--prefetch-scope must be csr, state or both");
+
+      const auto storage = string_arg("schedule-storage", "reg");
+      if (storage != "reg" && storage != "shared")
+        fail("--schedule-storage must be reg or shared");
+      swpf.storage = storage == "shared" ? swpf_storage_t::shared
+                                         : swpf_storage_t::reg;
+      const auto order = string_arg("gp-order", "split");
+      if (order != "split" && order != "interleaved")
+        fail("--gp-order must be split or interleaved");
+      swpf.gp_interleaved = order == "interleaved";
+
+      auto policy_int = [&](const char* name, bool allowed, int& value) {
+        if (result.count(name)) {
+          if (!allowed)
+            fail(std::string("--") + name + " is incompatible with this schedule");
+          value = result[name].as<int>();
+        }
+      };
+      policy_int("threads-per-block", true, swpf.threads);
+      policy_int("items-per-thread", true, swpf.items);
+      policy_int("group-size", policy == "gp", swpf.distance);
+      policy_int("pipeline-distance", policy == "spp" ||
+                     (policy == "serial" && mechanism == "hint"), swpf.distance);
+      policy_int("spp-stages", policy == "spp", swpf.spp_stages);
+      policy_int("inflight", policy == "amac" || policy == "imv", swpf.distance);
+      policy_int("vector-width", policy == "imv", swpf.vector_width);
+      if (result.count("gp-order") && policy != "gp")
+        fail("--gp-order requires --schedule=gp");
+      if ((result.count("group-size") || (policy == "amac" && result.count("inflight"))) &&
+          swpf.distance > swpf.items)
+        fail("group size or inflight count exceeds items-per-thread");
+    }
+    if (v2) {
+      const auto effective = resolve_v2(swpf);
+      if (const auto* reason = v2_configuration_error(effective))
+        fail(reason);
+      const char* schedule[] = {"serial", "gp", "spp", "amac", "imv"};
+      const char* prefetch[] = {"legacy", "off", "hint", "async_copy"};
+      const char* scope[] = {"csr", "state", "both"};
+      v2_config = {
+          {"advance", "merge_path_v2"},
+          {"schedule", schedule[static_cast<int>(effective.algorithm)]},
+          {"prefetch", prefetch[static_cast<int>(effective.mechanism)]},
+          {"threads_per_block", effective.threads},
+          {"items_per_thread", effective.items},
+          {"schedule_storage", effective.storage == swpf_storage_t::shared ? "shared" : "reg"},
+          {"slots", v2_slots(effective)},
+      };
+      if (effective.mechanism == swpf_mechanism_t::hint) {
+        v2_config["prefetch_target"] = effective.target == swpf_target_t::l1 ? "l1" : "l2";
+        v2_config["prefetch_scope"] = scope[static_cast<int>(effective.scope)];
+      }
+      if (effective.algorithm == swpf_algorithm_t::gp) {
+        v2_config["group_size"] = v2_slots(effective);
+        v2_config["gp_order"] = effective.gp_interleaved ? "interleaved" : "split";
+      } else if (effective.algorithm == swpf_algorithm_t::amac ||
+                 effective.algorithm == swpf_algorithm_t::imv) {
+        v2_config["inflight"] = effective.algorithm == swpf_algorithm_t::imv
+                                    ? effective.distance : v2_slots(effective);
+        if (effective.algorithm == swpf_algorithm_t::imv)
+          v2_config["vector_width"] = effective.vector_width;
+      } else {
+        if (effective.algorithm == swpf_algorithm_t::spp)
+          v2_config["spp_stages"] = effective.spp_stages;
+        if (effective.algorithm == swpf_algorithm_t::spp ||
+            effective.mechanism == swpf_mechanism_t::hint)
+          v2_config["pipeline_distance"] = effective.distance;
+      }
+      v2_config = {{"requested", {{"interface", legacy ? "legacy" : modern ? "v2" : "default"},
+                                   {"distance", swpf.distance}}},
+                   {"effective", v2_config}};
+      std::cout << "V2 configuration " << v2_config.dump() << '\n';
     }
 
     if (result.count("filter_algorithm") == 1) {

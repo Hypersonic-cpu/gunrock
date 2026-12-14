@@ -101,7 +101,7 @@ void test_bfs(int num_arguments, char** argument_array) {
     gunrock::util::stats::export_performance_stats(
         benchmark_metrics, n_edges, n_vertices, run_times, "bfs",
         arguments.filename, "market", arguments.json_dir, arguments.json_file,
-        source_vect, tag_vect, num_arguments, argument_array);
+        source_vect, tag_vect, num_arguments, argument_array, arguments.v2_config);
   }
 
   // Print info for last run

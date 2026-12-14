@@ -92,7 +92,8 @@ void export_performance_stats(
     std::vector<int>& sources,
     std::vector<std::string>& tags,
     int argc,
-    char** argv) {
+    char** argv,
+    const nlohmann::json& v2_config = nullptr) {
   float avg_run_time;
   float stdev_run_times;
   float min_run_time;
@@ -178,6 +179,9 @@ void export_performance_stats(
       "compiler", gunrock::util::stats::compiler));
   jsn.push_back(nlohmann::json::object_t::value_type(
       "compiler_version", gunrock::util::stats::compiler_version));
+
+  if (!v2_config.is_null())
+    jsn["advance_configuration"] = v2_config;
 
   // Include additional stats if this is a full performance run
   std::vector<int> search_depths;

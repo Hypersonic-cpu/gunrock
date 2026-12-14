@@ -133,7 +133,8 @@ TEST(operators_advance, merge_path_v2_frontier_edge_occurrences) {
     auto graph = graph::build<memory_space_t::device>(
         graph::graph_properties_t{}, csr);
     frontier_t input(source_rows.size()), output;
-    thrust::copy(source_rows.begin(), source_rows.end(), input.begin());
+    thrust::copy(source_rows.begin(), source_rows.end(),
+                 thrust::device_pointer_cast(input.data()));
     thrust::device_vector<int> segments, visits(columns.size());
     gcuda::multi_context_t context(0);
     const count_merge_path_edges_t<decltype(graph)> visit{graph, visits.data().get()};

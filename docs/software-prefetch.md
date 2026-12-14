@@ -155,3 +155,19 @@ whole campaign with `profiling/run_on_idle_a40.sh` to keep one GPU UUID.
 `--validate=small` exercises weighted fixtures with CPU references and
 `--validate=large` uses the study graphs. The driver records warmup and
 measured samples separately. Run `--report` to aggregate the recorded stages.
+
+`GUNROCK_V2_REPORT_WORK=1` adds row and edge counts for each advance call.
+`profiling/profile_swpf_v2.py` aligns those counts with the CUDA kernel
+trace by launch order. Native timing runs clear the variable. The CLI
+exports algorithm iteration counts with each V2 run.
+
+```bash
+profiling/run_on_idle_a40.sh bash -c '
+  set -e
+  for stage in A B C D E; do
+    python3 profiling/tune_swpf_v2.py --stage "$stage" --budget screen \
+      --validate-before-timing --output-dir "$1"
+  done
+  python3 profiling/tune_swpf_v2.py --report --output-dir "$1"
+' bash /path/to/new-results/campaign
+```

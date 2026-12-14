@@ -134,6 +134,28 @@ def profile(args, app, graph, source, cfg, name):
                 trace_advance_window_ms=(end - start) / 1e6, ncu_status=ncu_status)
 
 
+def validate_alternate_sources(args, best):
+    metadata = json.loads(args.robustness_metadata.read_text())
+    rows = []
+    for (app, graph, _), cfg in sorted(best.items()):
+        if app == "pr":
+            continue
+        for label in ("low", "high"):
+            source = metadata[graph][f"{label}_degree_source"]
+            folder = args.output_dir / "alternate-sources" / app / graph / str(source)
+            folder.mkdir(parents=True)
+            status = run_logged([
+                str(args.build_bin / app), "--market", str(args.data_root / f"{graph}.csr"),
+                "--src", str(source), "--advance=merge_path_v2", "--validate", *options(cfg),
+            ], folder, "validation")
+            log = (folder / "validation.log").read_text()
+            passed = status == 0 and bool(re.search(r"Number of errors\s*:\s*0\b", log))
+            rows.append(dict(app=app, graph=graph, source=source, degree=metadata[graph][f"{label}_degree"],
+                             status="OK" if passed else "FAILED", config=cfg))
+    (args.output_dir / "alternate-sources.json").write_text(json.dumps(rows, indent=2))
+    return all(row["status"] == "OK" for row in rows)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--campaign", required=True, type=Path)
@@ -141,17 +163,22 @@ def main():
     parser.add_argument("--build-bin", type=Path, default=REPO / "build/sm86_debug/bin")
     parser.add_argument("--data-root", type=Path, default=Path("/data/Graph-Datasets/csr"))
     parser.add_argument("--ncu", action="store_true")
+    parser.add_argument("--robustness-metadata", type=Path,
+                        help="validate winners at the recorded high and low outdegree sources")
     parser.add_argument("--ncu-graph", default="roadNet-CA")
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True)
     args.build_bin = args.build_bin.resolve()
     configs = {}
+    best = {}
     for file, label in (("best_overall.csv", "best"), ("best_prefetch.csv", "prefetch"),
                         ("best_schedule_only.csv", "schedule-only")):
         with (args.campaign / file).open() as stream:
             for row in csv.DictReader(stream):
                 key = tuple(row["case"].split("/"))
                 cfg = json.loads(row["v2_configuration"])
+                if label == "best":
+                    best[key] = cfg
                 variants = configs.setdefault(key, {"serial": {}})
                 if (cfg.get("schedule"), cfg.get("prefetch"), cfg.get("threads_per_block"),
                         cfg.get("items_per_thread")) == ("serial", "off", 128, 5):
@@ -165,7 +192,8 @@ def main():
             rows.append(row)
             print(json.dumps(row), flush=True)
             (args.output_dir / "profile-summary.json").write_text(json.dumps(rows, indent=2))
-    return int(any(row["status"] != "OK" for row in rows))
+    robust = not args.robustness_metadata or validate_alternate_sources(args, best)
+    return int(not robust or any(row["status"] != "OK" for row in rows))
 
 
 if __name__ == "__main__":

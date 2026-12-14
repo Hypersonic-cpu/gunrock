@@ -88,16 +88,35 @@ def profile(args, app, graph, source, cfg, name):
             "smsp__warps_eligible.avg.per_cycle_active",
             "smsp__issue_active.avg.pct_of_peak_sustained_active",
             "sm__warps_active.avg.pct_of_peak_sustained_active",
+            "smsp__warp_issue_stalled_mio_throttle_per_warp_active.pct",
+            "smsp__warp_issue_stalled_lg_throttle_per_warp_active.pct",
             "smsp__inst_executed.sum",
+            "smsp__thread_inst_executed_per_inst_executed.ratio",
+            "l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum",
             "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum",
+            "l1tex__t_sectors_pipe_lsu_mem_global_op_st.sum",
+            "l1tex__t_sectors_lookup_hit.sum",
+            "l1tex__t_sectors.sum",
             "lts__t_sectors_op_read.sum",
+            "lts__t_sectors_op_read_lookup_hit.sum",
+            "lts__t_sectors_op_write.sum",
+            "lts__t_sectors_op_write_lookup_hit.sum",
+            "lts__t_sectors_op_atom.sum",
             "dram__bytes_read.sum", "dram__bytes_write.sum",
+            "dram__throughput.avg.pct_of_peak_sustained_elapsed",
             "l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum",
+            "l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_st.sum",
             "l1tex__t_sectors_pipe_lsu_mem_local_op_ld.sum",
+            "l1tex__t_sectors_pipe_lsu_mem_local_op_st.sum",
         ]
-        metric_query = subprocess.check_output(
-            ["ncu", "--query-metrics", "--query-metrics-mode", "suffix"], text=True)
-        (folder / "ncu-metric-query.txt").write_text(metric_query)
+        query_file = args.output_dir / "ncu-metric-query.txt"
+        if not query_file.is_file():
+            metric_query = subprocess.check_output(
+                ["ncu", "--query-metrics", "--chip", "ga102", "--query-metrics-mode", "all"],
+                text=True)
+            query_file.write_text(metric_query)
+        else:
+            metric_query = query_file.read_text()
         supported = {line.split()[0] for line in metric_query.splitlines() if line.split()}
         missing = [metric for metric in metrics if metric not in supported]
         (folder / "ncu-unavailable-metrics.txt").write_text("\n".join(missing))

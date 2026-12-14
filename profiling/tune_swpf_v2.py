@@ -299,6 +299,20 @@ def resource_key(app, cfg):
             str(cfg["threads-per-block"]), str(cfg["items-per-thread"]))
 
 
+def fastest_with_ties(rows):
+    fastest = min(rows, key=lambda r: float(r["gpu_median_ms"]))
+    minimum = float(fastest["gpu_median_ms"])
+    tied = [row for row in rows
+            if float(row["gpu_median_ms"]) - minimum <=
+            max(float(row["gpu_mad_ms"]), float(fastest["gpu_mad_ms"]))]
+    policy_rank = {"serial": 0, "gp": 1, "spp": 2, "amac": 3, "imv": 4}
+    mechanism_rank = {"off": 0, "hint": 1, "async_copy": 2}
+    selected = min(tied, key=lambda row: (
+        policy_rank[row["requested"]["schedule"]], mechanism_rank[row["requested"]["prefetch"]],
+        row["dynamic_shared_bytes"], float(row["gpu_median_ms"])))
+    return {**selected, "fastest_observed_ms": minimum, "within_mad": len(tied)}
+
+
 def report(folder):
     history = load_history(folder, "ABCDE")
     references = {}
@@ -322,7 +336,7 @@ def report(folder):
     columns = ["case", "stage", "variant", "gpu_median_ms", "gpu_mad_ms",
                "original_ms", "reference_ms", "speedup", "vs_original",
                "paired_off_ms", "vs_paired_off", "samples", "iterations", "v2_configuration",
-               "dynamic_shared_bytes", *resource_columns]
+               "dynamic_shared_bytes", "fastest_observed_ms", "within_mad", *resource_columns]
     all_rows = []
     finalists = {}
     for key, rows in sorted(history.items()):
@@ -367,8 +381,7 @@ def report(folder):
         ("best_prefetch", lambda c: c["prefetch"] != "off"),
         ("best_overall", lambda c: True),
     ]:
-        write(name + ".csv", [min(eligible, key=lambda r: float(r["gpu_median_ms"]))
-                             for rows in finalists.values()
+        write(name + ".csv", [fastest_with_ties(eligible) for rows in finalists.values()
                              if (eligible := [r for r in rows if include(r["requested"])])])
     with (folder / "common-configuration.json").open("w") as stream:
         json.dump([{"normalized_geomean": score, "configuration": cfg}

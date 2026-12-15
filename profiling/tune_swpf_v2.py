@@ -91,7 +91,10 @@ def skip_reason(cfg, app):
     elif policy == "imv":
         slots = cfg["inflight"] + 1
     elif cfg["prefetch"] == "hint":
-        slots = min(items, 1 + cfg["pipeline-distance"])
+        distance = cfg["pipeline-distance"]
+        if distance >= items:
+            return "serial lookahead has no overlap with retirement at this tile size"
+        slots = min(items, 1 + distance)
     if policy in {"gp", "amac"} and slots > items:
         return "size exceeds the thread's merge items"
     if slots > MAX_SLOTS:
@@ -310,6 +313,8 @@ def make_suite(args):
     if args.validate:
         spec["runs"], spec["warmups"] = 1, 0
     history = load_history(args.output_dir, "ABCDE"[: "ABCDE".index(stage)])
+    history = {case: [r for r in rows if not skip_reason(r["requested"], case.split("/")[0])]
+               for case, rows in history.items()}
     configs, rows, selection = [], [], {}
     for app, application in spec["applications"].items():
         for case in application["cases"]:

@@ -67,13 +67,13 @@ __global__ void check_v2_unweighted(int* columns, int* labels) {
   using namespace gunrock::operators;
   swpf::run_buffered<swpf_algorithm_t::gp, swpf_mechanism_t::off,
                      swpf_target_t::l2, swpf_scope_t::csr, 0>(
-      graph, hook, registers, 4, 4, next, consume);
+      graph, hook, registers, 4, 4, remaining, next, consume);
   remaining = 2;
   swpf::run_buffered<swpf_algorithm_t::gp, swpf_mechanism_t::hint,
                      swpf_target_t::l2, swpf_scope_t::both, 0>(
-      graph, hook, shared, 4, 4, next, consume);
+      graph, hook, shared, 4, 4, remaining, next, consume);
   remaining = 2;
   swpf::run_buffered<swpf_algorithm_t::gp, swpf_mechanism_t::async_copy,
                      swpf_target_t::l2, swpf_scope_t::csr, 0>(
-      graph, hook, shared, 4, 4, next, consume);
+      graph, hook, shared, 4, 4, remaining, next, consume);
 }

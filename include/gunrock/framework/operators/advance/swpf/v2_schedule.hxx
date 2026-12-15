@@ -17,6 +17,7 @@ __device__ __forceinline__ void run_buffered(const graph_t& graph,
                                              slots_t& slots,
                                              int distance,
                                              int capacity,
+                                             const int& remaining,
                                              next_t next,
                                              consume_t consume) {
   using record_t = edge_record_t<graph_t>;
@@ -24,19 +25,21 @@ __device__ __forceinline__ void run_buffered(const graph_t& graph,
 
   auto discover = [&](int slot, const record_t& record) {
     stages::template discover<hook_t>(graph, record);
-    slots.write(slot, record);
+    slots.write_address(slot, record);
   };
   auto hint_state = [&](int slot) {
     if constexpr (mechanism == swpf_mechanism_t::hint && scope != swpf_scope_t::csr)
       stages::state(slots.read(slot), hook);
   };
   auto load = [&](int slot) {
-    auto record = slots.read(slot);
+    const auto edge = slots.read_edge(slot);
     if constexpr (mechanism == swpf_mechanism_t::async_copy) {
-      slots.copy_csr(slot, graph, record.edge);
+      slots.copy_csr(slot, graph, edge);
     } else {
+      record_t record{};
+      record.edge = edge;
       stages::template load<hook_t>(graph, record);
-      slots.write(slot, record);
+      slots.write_values(slot, record);
       if constexpr (policy != swpf_algorithm_t::gp || variant == 1)
         hint_state(slot);
     }
@@ -57,7 +60,7 @@ __device__ __forceinline__ void run_buffered(const graph_t& graph,
       }
     };
     swpf_policy<policy>::template run_grouped<record_t, swpf_v2_max_slots>(
-        capacity, next, discover, load, loaded, retire, finish);
+        capacity, remaining, next, discover, load, loaded, retire, finish);
   } else if constexpr (policy == swpf_algorithm_t::spp) {
     swpf_policy<policy>::template run_pipeline<variant, record_t>(
         distance, capacity, next, discover, load, retire);

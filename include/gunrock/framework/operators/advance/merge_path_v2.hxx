@@ -203,11 +203,11 @@ __global__ void merge_path_v2_kernel(graph_t G,
     swpf::shared_slots_t<graph_t, state_prefetch_t::uses_edge_weights> slots(
         state, capacity * blockDim.x);
     swpf::run_buffered<policy, mechanism, target, scope, variant>(
-        G, state_prefetch, slots, distance, capacity, next, consume);
+        G, state_prefetch, slots, distance, capacity, remaining, next, consume);
   } else {
     swpf::register_slots_t<graph_t, swpf_v2_max_slots> slots;
     swpf::run_buffered<policy, mechanism, target, scope, variant>(
-        G, state_prefetch, slots, distance, capacity, next, consume);
+        G, state_prefetch, slots, distance, capacity, remaining, next, consume);
   }
 }
 

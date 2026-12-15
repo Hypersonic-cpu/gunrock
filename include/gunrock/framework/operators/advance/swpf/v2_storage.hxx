@@ -25,6 +25,24 @@ struct register_slots_t {
       if (i == slot)
         records[i] = record;
   }
+
+  __device__ __forceinline__ void write_address(int slot, const record_t& record) {
+    write(slot, record);
+  }
+
+  __device__ __forceinline__ typename graph_t::edge_type read_edge(int slot) const {
+    return read(slot).edge;
+  }
+
+  __device__ __forceinline__ void write_values(int slot, const record_t& record) {
+#pragma unroll
+    for (int i = 0; i < capacity; ++i) {
+      if (i == slot) {
+        records[i].destination = record.destination;
+        records[i].weight = record.weight;
+      }
+    }
+  }
 };
 
 template <typename graph_t, bool weighted>
@@ -67,6 +85,24 @@ struct shared_slots_t {
 
   __device__ __forceinline__ void write(int slot, const record_t& record) {
     write_at(slot, threadIdx.x, record);
+  }
+
+  __device__ __forceinline__ void write_address(int slot, const record_t& record) {
+    const int i = index(slot);
+    source[i] = record.source;
+    edge[i] = record.edge;
+    output_index[i] = record.output_index;
+  }
+
+  __device__ __forceinline__ edge_t read_edge(int slot) const {
+    return edge[index(slot)];
+  }
+
+  __device__ __forceinline__ void write_values(int slot, const record_t& record) {
+    const int i = index(slot);
+    destination[i] = record.destination;
+    if constexpr (weighted)
+      weight[i] = record.weight;
   }
 
   __device__ __forceinline__ void write_at(int slot, int thread,

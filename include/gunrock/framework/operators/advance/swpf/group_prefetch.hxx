@@ -10,14 +10,15 @@ struct swpf_policy<swpf_algorithm_t::gp> {
             typename discover_t, typename load_t, typename loaded_t,
             typename consume_t, typename finish_t>
   __device__ __forceinline__ static void run_grouped(
-      int group, next_t next, discover_t discover, load_t load, loaded_t loaded,
-      consume_t consume, finish_t finish) {
-    while (true) {
+      int group, const int& remaining, next_t next, discover_t discover,
+      load_t load, loaded_t loaded, consume_t consume, finish_t finish) {
+    // remaining counts merge items, which bounds the number of actual edges.
+    while (remaining > 0) {
       int count = 0;
 #pragma unroll
       for (int slot = 0; slot < max_slots; ++slot) {
         record_t record{};
-        if (slot >= group || !next(record))
+        if (slot >= group || remaining == 0 || !next(record))
           break;
         discover(slot, record);
         ++count;
@@ -37,6 +38,9 @@ struct swpf_policy<swpf_algorithm_t::gp> {
       for (int slot = 0; slot < max_slots; ++slot)
         if (slot < count)
           consume(slot);
+      // A partial batch exhausted the cursor, including any row ends.
+      if (count < group)
+        break;
     }
   }
 

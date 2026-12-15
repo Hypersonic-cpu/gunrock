@@ -37,12 +37,12 @@ def base_suite(root, runs, seed, warmups):
         has_source = app != "pr"
         apps[app] = {
             "repeat_mode": "runs_in_one_process",
-            "load_balance": {"flag": "--advance", "policy": "merge_path_v2"},
+            "load_balance": {"flag": "--advance", "policy": "merge_path_v2_optimized"},
             "args": common + (["--src", "{source}"] if has_source else []),
             "cases": graph_cases if has_source else [{"graph": c["graph"]} for c in graph_cases],
         }
     return dict(runs=runs, seed=seed, warmups=warmups, binary_root=str(root),
-                supported_load_balances=["merge_path_v2"], graphs=old["graphs"],
+                supported_load_balances=["merge_path_v2_optimized"], graphs=old["graphs"],
                 applications=apps)
 
 
@@ -269,7 +269,7 @@ def load_history(folder, through):
             cfg = json.loads(row["v2_configuration"])
             row["requested"] = canonical({
                 k.replace("_", "-"): v for k, v in cfg.items()
-                if k not in {"slots", "advance"}})
+                if k not in {"slots", "advance", "implementation"}})
             row["stage"] = stage
             history.setdefault(key, []).append(row)
     return history
@@ -315,6 +315,13 @@ def make_suite(args):
     history = load_history(args.output_dir, "ABCDE"[: "ABCDE".index(stage)])
     history = {case: [r for r in rows if not skip_reason(r["requested"], case.split("/")[0])]
                for case, rows in history.items()}
+    roster = json.loads(subprocess.check_output(
+        [str((args.build_bin / "bfs").resolve()), "--list-v2-configurations"],
+        text=True))
+    compiled = [canonical({k.replace("_", "-"): v for k, v in c.items()
+                           if k not in {"slots", "advance", "implementation"}})
+                for c in roster]
+    available = {config_key(c) for c in compiled}
     configs, rows, selection = [], [], {}
     for app, application in spec["applications"].items():
         for case in application["cases"]:
@@ -322,6 +329,18 @@ def make_suite(args):
             key = key_for(app, case["graph"], source)
             seen = set()
             proposed = list(candidates(stage, history.get(key, []), args.budget, app))
+            if stage == "A":
+                proposed += [c for c in compiled if c["schedule"] == "serial"
+                             and c["prefetch"] == "off"]
+            if stage == "B":
+                proposed += [c for c in compiled if c["schedule"] != "serial"
+                             and c["prefetch"] == "off"]
+            if stage == "C":
+                proposed += [c for c in compiled if c["prefetch"] != "off"]
+                proposed += [paired_off(c) for c in proposed if c["prefetch"] != "off"
+                             and config_key(paired_off(c)) in available]
+            if stage == "D" and not any(config_key(c) in available for c in proposed):
+                proposed += list(select(history.get(key, []), 1, policy_key))
             if stage == "E":
                 proposed.extend(cfg for _, cfg in common_configs(history)[:1])
                 proposed += [{**cfg, "group-size": 5 if cfg["group-size"] == 4 else 4}
@@ -336,7 +355,7 @@ def make_suite(args):
                 if identity in seen:
                     continue
                 seen.add(identity)
-                skip = skip_reason(cfg, app)
+                skip = "" if identity in available else "configuration absent from the executable"
                 rows.append({"case": key, "requested": cfg, "skip_reason": skip})
                 if not skip:
                     if cfg not in configs:
@@ -418,9 +437,11 @@ def report(folder):
             threads, items = shape_of(cfg)
             row_bytes = 4 * (threads * items + 1)
             slots = json.loads(row["v2_configuration"])["slots"]
-            row["dynamic_shared_bytes"] = row_bytes if cfg["schedule-storage"] == "reg" else (
-                ((row_bytes + 15) // 16) * 16 +
-                threads * slots * (16 if row["benchmark"] == "bfs" else 20))
+            row["dynamic_shared_bytes"] = 0 if json.loads(row["v2_configuration"]).get(
+                "advance") == "merge_path_v2_optimized" else (
+                    row_bytes if cfg["schedule-storage"] == "reg" else
+                    ((row_bytes + 15) // 16) * 16 +
+                    threads * slots * (16 if row["benchmark"] == "bfs" else 20))
             if row["requested"]["prefetch"] != "off":
                 pair = paired_off(row["requested"])
                 off = next((float(r["gpu_median_ms"]) for r in reversed(rows)

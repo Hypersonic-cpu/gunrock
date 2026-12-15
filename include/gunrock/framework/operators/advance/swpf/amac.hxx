@@ -6,45 +6,45 @@ namespace gunrock::operators::advance::swpf {
 
 template <>
 struct swpf_policy<swpf_algorithm_t::amac> {
-  // Fixed-length chaining visits and retires slots in admission order.
-  // A completed slot is immediately refilled while other records stay live.
-  template <typename record_t, typename next_t, typename discover_t,
-            typename load_t, typename consume_t>
+  // Advance each live chain one dependency at a time. CSR has a fixed
+  // successor for each stage, so all occupied slots reach the same stage
+  // after a full round. Admission stops at the first empty slot.
+  template <int capacity, typename record_t, typename next_t,
+            typename discover_t, typename load_t, typename consume_t>
   __device__ __forceinline__ static void run(
-      int capacity, next_t next, discover_t discover, load_t load,
-      consume_t consume) {
-    enum class stage : unsigned char { empty, address, loaded };
-    stage states[swpf_v2_max_slots]{};
-    int live = 0;
-    bool exhausted = false;
+      next_t next, discover_t discover, load_t load, consume_t consume) {
     auto admit = [&](int slot) {
       record_t record{};
-      if (!exhausted && next(record)) {
-        discover(slot, record);
-        states[slot] = stage::address;
-        ++live;
-      } else {
-        exhausted = true;
-      }
+      if (!next(record))
+        return false;
+      discover(slot, record);
+      return true;
     };
 
-    for (int slot = 0; slot < capacity; ++slot)
-      admit(slot);
-    for (int slot = 0; live > 0; slot = (slot + 1) % capacity) {
-      switch (states[slot]) {
-        case stage::address:
+    int live = 0;
+#pragma unroll
+    for (int slot = 0; slot < capacity; ++slot) {
+      if (!admit(slot))
+        break;
+      ++live;
+    }
+
+    while (live) {
+#pragma unroll
+      for (int slot = 0; slot < capacity; ++slot)
+        if (slot < live)
           load(slot);
-          states[slot] = stage::loaded;
-          break;
-        case stage::loaded:
+
+      int refilled = 0;
+#pragma unroll
+      for (int slot = 0; slot < capacity; ++slot) {
+        if (slot < live) {
           consume(slot);
-          states[slot] = stage::empty;
-          --live;
-          admit(slot);
-          break;
-        case stage::empty:
-          break;
+          if (live == capacity && slot == refilled && admit(slot))
+            ++refilled;
+        }
       }
+      live = refilled;
     }
   }
 };

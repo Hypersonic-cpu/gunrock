@@ -144,18 +144,28 @@ struct enactor_t : gunrock::enactor_t<problem_t> {
       return false;
     };
 
-    if (P->param.options.advance_load_balance ==
-        operators::load_balance_t::merge_path_v2) {
+    using operators::load_balance_t;
+    const auto advance = P->param.options.advance_load_balance;
+    if (advance == load_balance_t::merge_path_v2 ||
+        advance == load_balance_t::merge_path_v2_optimized) {
 #if __HIP_PLATFORM_NVIDIA__
       using graph_t = decltype(G);
       if constexpr (std::is_base_of_v<typename graph_t::graph_csr_view_t,
                                       graph_t>) {
-        operators::advance::execute<operators::load_balance_t::merge_path_v2,
-                                    operators::advance_direction_t::forward,
-                                    operators::advance_io_type_t::graph,
-                                    operators::advance_io_type_t::none>(
-            G, E, spread, context, false, P->param.options.swpf,
-            operators::advance::swpf::pr_state_prefetch_t<weight_t>{plast, iweights, p});
+        if (advance == load_balance_t::merge_path_v2) {
+          operators::advance::execute<load_balance_t::merge_path_v2,
+                                      operators::advance_direction_t::forward,
+                                      operators::advance_io_type_t::graph,
+                                      operators::advance_io_type_t::none>(
+              G, E, spread, context, false);
+        } else {
+          operators::advance::execute<load_balance_t::merge_path_v2_optimized,
+                                      operators::advance_direction_t::forward,
+                                      operators::advance_io_type_t::graph,
+                                      operators::advance_io_type_t::none>(
+              G, E, spread, context, false, P->param.options.swpf,
+              operators::advance::swpf::pr_state_prefetch_t<weight_t>{plast, iweights, p});
+        }
         return;
       } else {
         error::throw_if_exception(hipErrorInvalidValue, "PR V2 requires CSR");

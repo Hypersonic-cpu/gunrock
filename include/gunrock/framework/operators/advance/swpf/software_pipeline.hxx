@@ -1,5 +1,7 @@
 #pragma once
 
+#include <utility>
+
 #include <gunrock/framework/operators/advance/swpf/types.hxx>
 
 namespace gunrock::operators::advance::swpf {
@@ -29,36 +31,50 @@ struct swpf_policy<swpf_algorithm_t::spp> {
         records[i] = record;
   }
 
-  template <int stages, typename record_t, typename next_t, typename discover_t,
-            typename load_t, typename consume_t>
+  template <typename step_t, int... step>
+  __device__ __forceinline__ static void timeline(step_t run_step,
+                                                 std::integer_sequence<int, step...>) {
+    (run_step(std::integral_constant<int, step>{}), ...);
+  }
+
+  template <int stages, int distance, int capacity, int items, typename record_t,
+            typename next_t, typename discover_t, typename load_t,
+            typename consume_t>
   __device__ __forceinline__ static void run_pipeline(
-      int distance, int capacity, next_t next, discover_t discover, load_t load,
-      consume_t consume) {
-    const int lead = (stages - 1) * distance;
-    int produced = 0;
-    bool exhausted = false;
-    for (int step = 0; !exhausted || step < produced + lead; ++step) {
-      if (!exhausted) {
+      next_t next, discover_t discover, load_t load, consume_t consume) {
+    constexpr int lead = (stages - 1) * distance;
+    bool occupied[capacity]{};
+    auto run_step = [&](auto position) {
+      constexpr int step = decltype(position)::value;
+      if constexpr (step < items) {
+        constexpr int slot = step % capacity;
         record_t record{};
-        if (next(record)) {
-          const int slot = produced % capacity;
+        bool valid;
+        if constexpr (step == 0)
+          valid = next(record);
+        else
+          valid = occupied[(step - 1) % capacity] && next(record);
+        occupied[slot] = valid;
+        if (valid) {
           discover(slot, record);
           if constexpr (stages == 2)
             load(slot);
-          ++produced;
-        } else {
-          exhausted = true;
         }
       }
-      if constexpr (stages == 3) {
-        const int at = step - distance;
-        if (at >= 0 && at < produced)
-          load(at % capacity);
+      if constexpr (stages == 3 && step >= distance && step - distance < items) {
+        constexpr int slot = (step - distance) % capacity;
+        if (occupied[slot])
+          load(slot);
       }
-      const int at = step - lead;
-      if (at >= 0 && at < produced)
-        consume(at % capacity);
-    }
+      if constexpr (step >= lead && step - lead < items) {
+        constexpr int slot = (step - lead) % capacity;
+        if (occupied[slot])
+          consume(slot);
+      }
+    };
+    // The prologue, steady state, and drain share a static timeline. Only
+    // admission success is dynamic. Each wrapped slot has already retired.
+    timeline(run_step, std::make_integer_sequence<int, items + lead>{});
   }
 
   template <int distance,

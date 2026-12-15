@@ -13,6 +13,9 @@ import subprocess
 from run_native_suite import REPO
 
 
+V2_KERNEL = re.compile(r"merge_path_v2_kernel|merge_path_v2_optimized(?:::|6)kernel")
+
+
 def run_logged(command, folder, name, env=None):
     (folder / f"{name}.command").write_text(
         "CUDA_VISIBLE_DEVICES=" + os.environ.get("CUDA_VISIBLE_DEVICES", "")
@@ -26,7 +29,7 @@ def run_logged(command, folder, name, env=None):
 
 def options(cfg):
     return [f"--{key.replace('_', '-')}={value}" for key, value in cfg.items()
-            if key not in {"advance", "slots"}]
+            if key not in {"advance", "slots", "implementation"}]
 
 
 def read_trace(path):
@@ -41,7 +44,7 @@ def profile(args, app, graph, source, cfg, name):
     folder = args.output_dir / app / graph / name
     folder.mkdir(parents=True)
     command = [str(args.build_bin / app), "--market", str(args.data_root / f"{graph}.csr"),
-               "--advance=merge_path_v2", *options(cfg)]
+               "--advance=merge_path_v2_optimized", *options(cfg)]
     if app != "pr":
         command.extend(("--src", source))
     if run_logged([str(item) for item in [*command, "--validate"]],
@@ -60,7 +63,7 @@ def profile(args, app, graph, source, cfg, name):
                   folder, "nsys-stats"):
         return dict(app=app, graph=graph, variant=name, status="NSYS export failed")
     trace = read_trace(folder / "trace_cuda_gpu_trace_mangled.csv")
-    advance = [row for row in trace if "merge_path_v2_kernel" in row.get("Name", "")]
+    advance = [row for row in trace if V2_KERNEL.search(row.get("Name", ""))]
     if not advance:
         return dict(app=app, graph=graph, variant=name, status="no advance launches")
     work = [
@@ -124,8 +127,8 @@ def profile(args, app, graph, source, cfg, name):
         if available:
             ncu_status = run_logged([
                 "ncu", "--replay-mode", "application", "--clock-control", "none",
-                "--cache-control", "none", "--kernel-name-base", "function",
-                "--kernel-name", "regex:merge_path_v2_kernel", "--launch-skip",
+                "--cache-control", "none", "--kernel-name-base", "mangled",
+                "--kernel-name", "regex:" + V2_KERNEL.pattern, "--launch-skip",
                 str(launch_skip), "--launch-count", "1", "--metrics", ",".join(available),
                 "--export", str(folder / "hotspot"), *command,
             ], folder, "ncu")
@@ -142,7 +145,7 @@ def profile(args, app, graph, source, cfg, name):
         if not row.get("GrdX") or not start <= int(row["Start (ns)"]) < end:
             continue
         kernel = row["Name"].lower()
-        phase = ("advance" if "merge_path_v2_kernel" in kernel else
+        phase = ("advance" if V2_KERNEL.search(kernel) else
                  "scan" if "scan" in kernel else
                  "filter" if "bypass" in kernel or "select" in kernel else "other")
         phase_ns[phase] += int(row["Duration (ns)"])
@@ -165,7 +168,7 @@ def validate_alternate_sources(args, best):
             folder.mkdir(parents=True)
             status = run_logged([
                 str(args.build_bin / app), "--market", str(args.data_root / f"{graph}.csr"),
-                "--src", str(source), "--advance=merge_path_v2", "--validate", *options(cfg),
+                "--src", str(source), "--advance=merge_path_v2_optimized", "--validate", *options(cfg),
             ], folder, "validation")
             log = (folder / "validation.log").read_text()
             passed = status == 0 and bool(re.search(r"Number of errors\s*:\s*0\b", log))
@@ -198,7 +201,7 @@ def main():
                 cfg = json.loads(row["v2_configuration"])
                 if label == "best":
                     best[key] = cfg
-                variants = configs.setdefault(key, {"serial": {}})
+                variants = configs.setdefault(key, {"serial": {"schedule": "serial"}})
                 if (cfg.get("schedule"), cfg.get("prefetch"), cfg.get("threads_per_block"),
                         cfg.get("items_per_thread")) == ("serial", "off", 128, 5):
                     continue

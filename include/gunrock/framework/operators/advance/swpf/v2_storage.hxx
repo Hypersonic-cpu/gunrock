@@ -10,52 +10,47 @@ struct register_slots_t {
   using record_t = edge_record_t<graph_t>;
   record_t records[capacity];
 
+  // The scheduling loops pass constant slot indices after unrolling.
   __device__ __forceinline__ record_t read(int slot) const {
-    record_t record{};
-#pragma unroll
-    for (int i = 0; i < capacity; ++i)
-      if (i == slot)
-        record = records[i];
-    return record;
+    return records[slot];
   }
 
-  __device__ __forceinline__ void write(int slot, const record_t& record) {
-#pragma unroll
-    for (int i = 0; i < capacity; ++i)
-      if (i == slot)
-        records[i] = record;
+  __device__ __forceinline__ record_t read_address(int slot) const {
+    const auto& record = records[slot];
+    return {record.source, record.edge, record.output_index, {}, {}};
   }
 
   __device__ __forceinline__ void write_address(int slot, const record_t& record) {
-    write(slot, record);
+    auto& slot_record = records[slot];
+    slot_record.source = record.source;
+    slot_record.edge = record.edge;
+    slot_record.output_index = record.output_index;
   }
 
   __device__ __forceinline__ typename graph_t::edge_type read_edge(int slot) const {
-    return read(slot).edge;
+    return records[slot].edge;
   }
 
   __device__ __forceinline__ void write_values(int slot, const record_t& record) {
-#pragma unroll
-    for (int i = 0; i < capacity; ++i) {
-      if (i == slot) {
-        records[i].destination = record.destination;
-        records[i].weight = record.weight;
-      }
-    }
+    records[slot].destination = record.destination;
+    records[slot].weight = record.weight;
   }
 };
 
-template <typename graph_t, bool weighted>
+template <typename graph_t, bool weighted, bool has_output, int threads,
+          int capacity>
 struct shared_slots_t {
   using record_t = edge_record_t<graph_t>;
   using vertex_t = typename graph_t::vertex_type;
   using edge_t = typename graph_t::edge_type;
   using weight_t = typename graph_t::weight_type;
 
-  // The block size is a multiple of a warp, so the start of each field
-  // is aligned for its type, even when consecutive fields differ in size.
-  static constexpr int bytes_per_record =
-      2 * sizeof(vertex_t) + 2 * sizeof(edge_t) + (weighted ? sizeof(weight_t) : 0);
+  // Warp-aligned field planes make consecutive lanes access consecutive
+  // entries and preserve alignment even when graph fields differ in size.
+  static constexpr int entries = threads * capacity;
+  static constexpr int bytes =
+      entries * (2 * sizeof(vertex_t) + (1 + has_output) * sizeof(edge_t) +
+                 (weighted ? sizeof(weight_t) : 0));
 
   vertex_t* source;
   edge_t* edge;
@@ -63,35 +58,48 @@ struct shared_slots_t {
   vertex_t* destination;
   weight_t* weight;
 
-  __device__ __forceinline__ shared_slots_t(unsigned char* buffer, int entries) {
+  __device__ __forceinline__ explicit shared_slots_t(unsigned char* buffer) {
     source = reinterpret_cast<vertex_t*>(buffer);
     edge = reinterpret_cast<edge_t*>(source + entries);
     output_index = edge + entries;
-    destination = reinterpret_cast<vertex_t*>(output_index + entries);
+    destination = reinterpret_cast<vertex_t*>(output_index + has_output * entries);
     weight = reinterpret_cast<weight_t*>(destination + entries);
   }
 
   __device__ __forceinline__ static int index(int slot) {
-    return slot * blockDim.x + threadIdx.x;
+    return slot * threads + threadIdx.x;
+  }
+
+  __device__ __forceinline__ record_t read_address(int slot) const {
+    const int i = index(slot);
+    record_t record{};
+    record.source = source[i];
+    record.edge = edge[i];
+    if constexpr (has_output)
+      record.output_index = output_index[i];
+    return record;
   }
 
   __device__ __forceinline__ record_t read(int slot) const {
     const int i = index(slot);
-    record_t record{source[i], edge[i], output_index[i], destination[i], {}};
+    auto record = read_address(slot);
+    record.destination = destination[i];
     if constexpr (weighted)
       record.weight = weight[i];
     return record;
   }
 
-  __device__ __forceinline__ void write(int slot, const record_t& record) {
-    write_at(slot, threadIdx.x, record);
+  __device__ __forceinline__ void write_address_at(
+      int slot, int thread, const record_t& record) {
+    const int i = slot * threads + thread;
+    source[i] = record.source;
+    edge[i] = record.edge;
+    if constexpr (has_output)
+      output_index[i] = record.output_index;
   }
 
   __device__ __forceinline__ void write_address(int slot, const record_t& record) {
-    const int i = index(slot);
-    source[i] = record.source;
-    edge[i] = record.edge;
-    output_index[i] = record.output_index;
+    write_address_at(slot, threadIdx.x, record);
   }
 
   __device__ __forceinline__ edge_t read_edge(int slot) const {
@@ -100,17 +108,6 @@ struct shared_slots_t {
 
   __device__ __forceinline__ void write_values(int slot, const record_t& record) {
     const int i = index(slot);
-    destination[i] = record.destination;
-    if constexpr (weighted)
-      weight[i] = record.weight;
-  }
-
-  __device__ __forceinline__ void write_at(int slot, int thread,
-                                            const record_t& record) {
-    const int i = slot * blockDim.x + thread;
-    source[i] = record.source;
-    edge[i] = record.edge;
-    output_index[i] = record.output_index;
     destination[i] = record.destination;
     if constexpr (weighted)
       weight[i] = record.weight;

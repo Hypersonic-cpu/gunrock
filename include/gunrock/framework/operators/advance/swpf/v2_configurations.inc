@@ -1,0 +1,41 @@
+// Threads, items, policy, prefetch, cache, scope, storage, distance, variant.
+// Off and async ignore cache and scope. Variant is GP order (0 split, 1
+// interleaved), SPP stages, IMV width, or 0 for serial and AMAC.
+GUNROCK_MPV2_CONFIG(128, 5, none, off, l2, csr, reg, 2, 0)
+GUNROCK_MPV2_CONFIG(64, 5, none, off, l2, csr, reg, 2, 0)
+GUNROCK_MPV2_CONFIG(128, 8, none, off, l2, csr, reg, 2, 0)
+GUNROCK_MPV2_CONFIG(128, 5, none, hint, l1, csr, reg, 2, 0)
+GUNROCK_MPV2_CONFIG(128, 5, none, hint, l2, csr, reg, 2, 0)
+
+GUNROCK_MPV2_CONFIG(128, 5, gp, off, l2, csr, reg, 2, 0)
+GUNROCK_MPV2_CONFIG(128, 5, gp, off, l2, csr, reg, 4, 0)
+GUNROCK_MPV2_CONFIG(128, 5, gp, off, l2, csr, reg, 5, 0)
+GUNROCK_MPV2_CONFIG(128, 5, gp, off, l2, csr, shared, 5, 0)
+GUNROCK_MPV2_CONFIG(64, 5, gp, off, l2, csr, reg, 5, 0)
+GUNROCK_MPV2_CONFIG(64, 5, gp, off, l2, csr, shared, 5, 0)
+GUNROCK_MPV2_CONFIG(128, 5, gp, hint, l2, both, reg, 2, 1)
+GUNROCK_MPV2_CONFIG(128, 5, gp, hint, l2, state, reg, 5, 0)
+GUNROCK_MPV2_CONFIG(128, 5, gp, hint, l2, state, shared, 5, 0)
+GUNROCK_MPV2_CONFIG(128, 5, gp, async_copy, l2, csr, shared, 4, 0)
+GUNROCK_MPV2_CONFIG(128, 5, gp, async_copy, l2, csr, shared, 5, 0)
+GUNROCK_MPV2_CONFIG(64, 5, gp, async_copy, l2, csr, shared, 5, 0)
+
+GUNROCK_MPV2_CONFIG(128, 5, spp, off, l2, csr, reg, 2, 2)
+GUNROCK_MPV2_CONFIG(128, 5, spp, off, l2, csr, reg, 2, 3)
+GUNROCK_MPV2_CONFIG(128, 5, spp, off, l2, csr, shared, 2, 3)
+GUNROCK_MPV2_CONFIG(128, 5, spp, hint, l2, both, reg, 2, 3)
+GUNROCK_MPV2_CONFIG(128, 5, spp, hint, l2, state, reg, 2, 2)
+GUNROCK_MPV2_CONFIG(128, 8, spp, off, l2, csr, reg, 5, 2)
+GUNROCK_MPV2_CONFIG(128, 8, spp, hint, l2, state, reg, 5, 2)
+
+GUNROCK_MPV2_CONFIG(128, 5, amac, off, l2, csr, reg, 2, 0)
+GUNROCK_MPV2_CONFIG(128, 5, amac, off, l2, csr, reg, 4, 0)
+GUNROCK_MPV2_CONFIG(128, 5, amac, off, l2, csr, shared, 4, 0)
+GUNROCK_MPV2_CONFIG(128, 5, amac, hint, l2, state, reg, 4, 0)
+GUNROCK_MPV2_CONFIG(128, 8, amac, off, l2, csr, reg, 4, 0)
+
+GUNROCK_MPV2_CONFIG(128, 5, imv, off, l2, csr, shared, 2, 8)
+GUNROCK_MPV2_CONFIG(128, 5, imv, off, l2, csr, shared, 2, 16)
+GUNROCK_MPV2_CONFIG(128, 5, imv, off, l2, csr, shared, 2, 32)
+GUNROCK_MPV2_CONFIG(128, 5, imv, hint, l2, state, shared, 2, 16)
+GUNROCK_MPV2_CONFIG(128, 5, imv, off, l2, csr, shared, 3, 32)

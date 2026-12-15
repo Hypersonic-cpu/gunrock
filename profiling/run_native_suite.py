@@ -284,9 +284,9 @@ class Suite:
                     raise SuiteConfigError(f"invalid variant selection for {key}")
                 return [v2[i] for i in indices]
 
-            if any(app.effective_load_balance() != "merge_path_v2" or
+            if any(app.effective_load_balance() not in {"merge_path_v2", "merge_path_v2_optimized"} or
                    app.repeat_mode != "runs_in_one_process" for app in apps):
-                raise SuiteConfigError("V2 variants require merge_path_v2 and runs_in_one_process")
+                raise SuiteConfigError("V2 variants require a Merge Path V2 policy and runs_in_one_process")
             apps = tuple(replace(app, cases=tuple(
                 replace(case, v2_config=config)
                 for case in app.cases for config in selected(app, case)

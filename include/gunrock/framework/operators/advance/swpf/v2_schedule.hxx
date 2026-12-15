@@ -8,24 +8,28 @@
 
 namespace gunrock::operators::advance::swpf {
 
-template <swpf_algorithm_t policy, swpf_mechanism_t mechanism,
-          swpf_target_t target, swpf_scope_t scope, int variant,
-          typename graph_t, typename hook_t, typename slots_t, typename next_t,
-          typename consume_t>
+template <typename configuration_t, typename graph_t, typename hook_t,
+          typename slots_t, typename next_t, typename consume_t>
 __device__ __forceinline__ void run_buffered(const graph_t& graph,
-                                             hook_t hook,
-                                             slots_t& slots,
-                                             int distance,
-                                             int capacity,
-                                             const int& remaining,
-                                             next_t next,
-                                             consume_t consume) {
+                                            hook_t hook,
+                                            slots_t& slots,
+                                            next_t next,
+                                            consume_t consume) {
+  constexpr auto policy = configuration_t::policy;
+  constexpr auto mechanism = configuration_t::mechanism;
+  constexpr auto target = configuration_t::target;
+  constexpr auto scope = configuration_t::scope;
+  constexpr int items = configuration_t::items;
+  constexpr int capacity = configuration_t::slots;
+  constexpr auto options = configuration_t::options();
+  constexpr bool interleaved = options.gp_interleaved;
   using record_t = edge_record_t<graph_t>;
   using stages = stages_t<mechanism, target, scope>;
 
   auto discover = [&](int slot, const record_t& record) {
     stages::template discover<hook_t>(graph, record);
-    slots.write_address(slot, record);
+    if constexpr (policy != swpf_algorithm_t::imv)
+      slots.write_address(slot, record);
   };
   auto hint_state = [&](int slot) {
     if constexpr (mechanism == swpf_mechanism_t::hint && scope != swpf_scope_t::csr)
@@ -40,7 +44,7 @@ __device__ __forceinline__ void run_buffered(const graph_t& graph,
       record.edge = edge;
       stages::template load<hook_t>(graph, record);
       slots.write_values(slot, record);
-      if constexpr (policy != swpf_algorithm_t::gp || variant == 1)
+      if constexpr (policy != swpf_algorithm_t::gp || interleaved)
         hint_state(slot);
     }
   };
@@ -48,7 +52,7 @@ __device__ __forceinline__ void run_buffered(const graph_t& graph,
 
   if constexpr (policy == swpf_algorithm_t::gp) {
     auto loaded = [&](int slot) {
-      if constexpr (variant == 0)
+      if constexpr (!interleaved)
         hint_state(slot);
     };
     auto finish = [] {
@@ -59,26 +63,29 @@ __device__ __forceinline__ void run_buffered(const graph_t& graph,
         __pipeline_wait_prior(0);
       }
     };
-    swpf_policy<policy>::template run_grouped<record_t, swpf_v2_max_slots>(
-        capacity, remaining, next, discover, load, loaded, retire, finish);
+    swpf_policy<policy>::template run_grouped<record_t, capacity, items>(
+        next, discover, load, loaded, retire, finish);
   } else if constexpr (policy == swpf_algorithm_t::spp) {
-    swpf_policy<policy>::template run_pipeline<variant, record_t>(
-        distance, capacity, next, discover, load, retire);
+    swpf_policy<policy>::template run_pipeline<options.spp_stages,
+                                              options.distance, capacity,
+                                              items, record_t>(
+        next, discover, load, retire);
   } else if constexpr (policy == swpf_algorithm_t::amac) {
-    swpf_policy<policy>::template run<record_t>(
-        capacity, next, discover, load, retire);
+    swpf_policy<policy>::template run<capacity, record_t>(
+        next, discover, load, retire);
   } else if constexpr (policy == swpf_algorithm_t::imv) {
-    swpf_policy<policy>::template run<record_t>(
-        distance, capacity - 1, slots, next, discover, load, retire);
+    swpf_policy<policy>::template run<options.vector_width, options.distance, record_t>(
+        slots, next, discover, load, retire);
   } else {
     // Serial CSR lookahead. Demand loads remain at consumption time.
     auto demand_then_consume = [&](int slot) {
-      auto record = slots.read(slot);
+      auto record = slots.read_address(slot);
       stages::template load<hook_t>(graph, record);
       consume(record);
     };
-    swpf_policy<swpf_algorithm_t::spp>::template run_pipeline<2, record_t>(
-        distance, capacity, next, discover, [](int) {}, demand_then_consume);
+    swpf_policy<swpf_algorithm_t::spp>::template run_pipeline<
+        2, options.distance, capacity, items, record_t>(
+        next, discover, [](int) {}, demand_then_consume);
   }
 }
 

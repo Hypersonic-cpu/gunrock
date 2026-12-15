@@ -11,12 +11,10 @@
 
 #pragma once
 
-#include <iostream>
-
 #include <gunrock/util/math.hxx>
 #include <gunrock/cuda/context.hxx>
 
-#include <gunrock/framework/operators/advance/swpf/v2_schedule.hxx>
+#include <gunrock/framework/operators/configs.hxx>
 
 #include <thrust/binary_search.h>
 #include <thrust/iterator/counting_iterator.h>
@@ -65,261 +63,191 @@ __host__ __device__ __forceinline__ void merge_path(
 }
 }  // namespace search
 
-// The sum of row boundaries and edges can exceed either graph index type.
-using diagonal_t = long long;
-
-__host__ __device__ constexpr std::size_t tile_index(std::size_t x,
-                                 std::size_t y,
-                                 std::size_t grid_y) {
-  return x * grid_y + y;
-}
-
-template <swpf_algorithm_t policy,
-          swpf_mechanism_t mechanism,
-          swpf_target_t target,
-          swpf_scope_t scope,
-          swpf_storage_t storage,
-          int variant,
+template <std::size_t items_per_thread,
+          std::size_t threads_per_block,
+          std::size_t merge_tile_size,
           advance_io_type_t input_type,
           advance_io_type_t output_type,
           typename graph_t,
           typename operator_t,
-          typename frontier_value_t,
-          typename offset_t,
-          typename state_prefetch_t>
+          typename frontier_t,
+          typename work_tiles_t>
 __global__ void merge_path_v2_kernel(graph_t G,
                                      operator_t op,
-                                     const frontier_value_t* input,
-                                     frontier_value_t* output,
-                                     const offset_t* row_end_offsets,
-                                     diagonal_t elements,
-                                     diagonal_t atoms,
-                                     std::size_t num_merge_tiles,
-                                     int items_per_thread,
-                                     int distance,
-                                     int capacity,
-                                     state_prefetch_t state_prefetch) {
-  const int tile_size = items_per_thread * blockDim.x;
-  using vertex_t = typename graph_t::vertex_type;
-  using edge_t = typename graph_t::edge_type;
+                                     frontier_t input,
+                                     frontier_t output,
+                                     work_tiles_t* segments,
+                                     std::size_t num_merge_tiles) {
+  using type_t = typename frontier_t::type_t;
+  using offset_t = typename frontier_t::offset_t;
 
-  __shared__ coordinate_t<diagonal_t> tile_coords[2];
-  extern __shared__ __align__(16) unsigned char buffer[];
-  auto* tile_row_ends = reinterpret_cast<offset_t*>(buffer);
+  __shared__ coordinate_t<offset_t> tile_coords[2];
+  __shared__ offset_t
+      tile_row_offsets_end[items_per_thread + merge_tile_size + 1];
 
-  const auto tile = tile_index(blockIdx.x, blockIdx.y, gridDim.y);
-  if (tile >= num_merge_tiles)
+  auto elements = (input_type == advance_io_type_t::graph)
+                      ? G.get_number_of_vertices()
+                      : input.get_number_of_elements();
+
+  auto atoms = (input_type == advance_io_type_t::graph)
+                   ? G.get_number_of_edges()
+                   : output.get_number_of_elements();
+
+  auto row_end_offsets = (input_type == advance_io_type_t::graph)
+                             ? G.get_row_offsets() + 1
+                             : segments + 1;
+
+  int tile_idx = (blockIdx.x * gridDim.y) + blockIdx.y;  // Tile Index
+  if (tile_idx >= num_merge_tiles)
     return;
 
-  const diagonal_t begin = static_cast<diagonal_t>(tile) * tile_size;
-  const diagonal_t end = std::min(begin + tile_size, elements + atoms);
+  /// For each block, generate the starting and ending coordinates of a tile.
+  /// This corresponds to the starting and ending vertices and the edges.
   if (threadIdx.x < 2) {
-    search::merge_path(threadIdx.x == 0 ? begin : end, row_end_offsets,
-                       thrust::counting_iterator<diagonal_t>(0), elements,
-                       atoms, tile_coords[threadIdx.x]);
+    coordinate_t<offset_t> coords;
+    offset_t diagonal = (tile_idx + threadIdx.x) * merge_tile_size;
+    thrust::counting_iterator<offset_t> indices(0);
+
+    search::merge_path(static_cast<offset_t>(diagonal),  // diagonal
+                       row_end_offsets,                  // list A
+                       indices,                          // list B
+                       static_cast<offset_t>(elements),  // input elements
+                       static_cast<offset_t>(atoms),     // work items
+                       coords                            // coordinates
+    );
+
+    tile_coords[threadIdx.x] = coords;
   }
   __syncthreads();
 
-  const auto first = tile_coords[0];
-  const auto last = tile_coords[1];
-  const int rows = last.x - first.x;
-  const int edges = last.y - first.y;
-  // The lookahead belongs to the last row when this tile ends inside it.
-  const int row_ends = rows + (last.x < elements);
-  for (int base = 0; base < row_ends; base += blockDim.x) {
-    const int i = base + threadIdx.x;
-    if (i < row_ends)
-      tile_row_ends[i] = row_end_offsets[first.x + i];
+  coordinate_t<offset_t> tile_idx_start = tile_coords[0];
+  coordinate_t<offset_t> tile_idx_end = tile_coords[1];
+
+  // Consume Tile
+  offset_t tile_num_rows = tile_idx_end.x - tile_idx_start.x;
+  offset_t tile_num_nonzeros = tile_idx_end.y - tile_idx_start.y;
+
+// Gather the row end-offsets for the merge tile into shared memory
+#pragma unroll 1
+  for (unsigned int item = threadIdx.x;          //
+       item < tile_num_rows + items_per_thread;  //
+       item += threads_per_block) {
+    const int offset = std::min(static_cast<int>(tile_idx_start.x + item),
+                                static_cast<int>(elements - 1));
+    tile_row_offsets_end[item] = row_end_offsets[offset];
   }
-  // The last iteration can have only part of a warp writing row ends.
-  // Reconverge every warp before publishing the tile to the block.
-  __syncwarp();
+
   __syncthreads();
 
-  const int local_begin = threadIdx.x * items_per_thread;
-  coordinate_t<int> cursor{};
-  int remaining = std::min(items_per_thread, rows + edges - local_begin);
-  if (remaining > 0) {
-    // Use global edge numbers for comparisons against the shared row ends.
-    search::merge_path(local_begin, tile_row_ends,
-                       thrust::counting_iterator<diagonal_t>(first.y), rows,
-                       edges, cursor);
-  }
+  // Identify starting and ending diagonals and find starting and ending
+  // Merge-Path coordinates (row-idx, nonzero-idx) for each thread.
+  thrust::counting_iterator<offset_t> tile_nonzeros(
+      tile_idx_start.y);  // Per Thread Merge
+                          // list B: Non-zero indices (ℕ)
 
-  auto next = [&](swpf::edge_record_t<graph_t>& record) {
-    while (remaining > 0) {
-      --remaining;
-      const auto atom = first.y + cursor.y;
-      const auto row = first.x + cursor.x;
-      if (row >= elements || cursor.x >= row_ends)
-        return false;
-      if (atom >= tile_row_ends[cursor.x]) {
-        ++cursor.x;
-        continue;
-      }
-      if (cursor.y >= edges || atom >= atoms)
-        return false;
-      ++cursor.y;
-      if constexpr (input_type == advance_io_type_t::graph) {
-        record.source = static_cast<vertex_t>(row);
-        record.edge = static_cast<edge_t>(atom);
-      } else {
-        record.source = input[row];
-        // The prefix scan assigns invalid entries zero edges.
-        if (!gunrock::util::limits::is_valid(record.source)) {
-          asm volatile("trap;");
-          return false;
-        }
-        const auto row_begin = cursor.x > 0 ? tile_row_ends[cursor.x - 1]
-                             : row > 0     ? row_end_offsets[row - 1]
-                                           : 0;
-        record.edge = G.get_starting_edge(record.source) + (atom - row_begin);
-      }
-      record.output_index = atom;
-      return true;
-    }
-    return false;
-  };
+  coordinate_t<offset_t> thread_idx_start;
+  // coordinate_t<offset_t> thread_idx_end;
 
-  auto consume = [&](const swpf::edge_record_t<graph_t>& record) {
-    const bool keep =
-        op(record.source, record.destination, record.edge, record.weight);
-    if constexpr (output_type != advance_io_type_t::none)
-      output[record.output_index] =
-          keep ? record.destination
-               : gunrock::numeric_limits<frontier_value_t>::invalid();
-  };
+  search::merge_path(
+      static_cast<offset_t>(threadIdx.x * items_per_thread),  // Diagonal
+      tile_row_offsets_end,                                   // List A: SHMEM
+      tile_nonzeros,                                          // List B
+      tile_num_rows, tile_num_nonzeros,                       // NZR, NNZ
+      thread_idx_start                                        // Output: Coords
+  );
 
-  if constexpr (policy == swpf_algorithm_t::none &&
-                mechanism == swpf_mechanism_t::off) {
-    swpf::edge_record_t<graph_t> record;
-    while (next(record)) {
-      swpf::load_csr<state_prefetch_t>(G, record);
-      consume(record);
-    }
-  } else if constexpr (storage == swpf_storage_t::shared) {
-    const auto row_bytes = (tile_size + 1) * sizeof(offset_t);
-    auto* state = buffer + ((row_bytes + 15) & ~std::size_t(15));
-    swpf::shared_slots_t<graph_t, state_prefetch_t::uses_edge_weights> slots(
-        state, capacity * blockDim.x);
-    swpf::run_buffered<policy, mechanism, target, scope, variant>(
-        G, state_prefetch, slots, distance, capacity, remaining, next, consume);
-  } else {
-    swpf::register_slots_t<graph_t, swpf_v2_max_slots> slots;
-    swpf::run_buffered<policy, mechanism, target, scope, variant>(
-        G, state_prefetch, slots, distance, capacity, remaining, next, consume);
-  }
-}
+  // Perf-sync, not required.
+  // __syncthreads();
 
-template <swpf_algorithm_t policy, swpf_storage_t storage, int variant,
-          typename launch_t>
-void dispatch_mechanism(const swpf_options_t& options, launch_t launch) {
-  using mechanism = swpf_mechanism_t;
-  using target = swpf_target_t;
-  using scope = swpf_scope_t;
-  if (options.mechanism == mechanism::off) {
-    launch.template run<policy, mechanism::off, target::l2, scope::csr, storage,
-                        variant>();
-  } else if (options.mechanism == mechanism::async_copy) {
-    if constexpr (policy == swpf_algorithm_t::gp && storage == swpf_storage_t::shared &&
-                  variant == 0)
-      launch.async_copy();
-  } else if constexpr (policy == swpf_algorithm_t::none) {
-    if (options.target == target::l1)
-      launch.template run<policy, mechanism::hint, target::l1, scope::csr,
-                          storage, variant>();
-    else
-      launch.template run<policy, mechanism::hint, target::l2, scope::csr,
-                          storage, variant>();
-  } else {
-    if (options.target == target::l1) {
-      if (options.scope == scope::csr)
-        launch.template run<policy, mechanism::hint, target::l1, scope::csr, storage, variant>();
-      else if (options.scope == scope::state)
-        launch.template run<policy, mechanism::hint, target::l1, scope::state, storage, variant>();
-      else
-        launch.template run<policy, mechanism::hint, target::l1, scope::both, storage, variant>();
-    } else {
-      if (options.scope == scope::csr)
-        launch.template run<policy, mechanism::hint, target::l2, scope::csr, storage, variant>();
-      else if (options.scope == scope::state)
-        launch.template run<policy, mechanism::hint, target::l2, scope::state, storage, variant>();
-      else
-        launch.template run<policy, mechanism::hint, target::l2, scope::both, storage, variant>();
-    }
-  }
-}
-
-template <swpf_algorithm_t policy, int variant, typename launch_t>
-void dispatch_storage(const swpf_options_t& options, launch_t launch) {
-  if (options.storage == swpf_storage_t::shared)
-    dispatch_mechanism<policy, swpf_storage_t::shared, variant>(options, launch);
-  else
-    dispatch_mechanism<policy, swpf_storage_t::reg, variant>(options, launch);
-}
-
-template <advance_io_type_t input_type, advance_io_type_t output_type,
-          typename graph_t, typename operator_t, typename value_t,
-          typename state_prefetch_t>
-struct launcher_t {
-  using offset_t = typename graph_t::edge_type;
-  using weight_t = typename graph_t::weight_type;
-  graph_t graph;
-  operator_t op;
-  const value_t* input;
-  value_t* output;
-  const offset_t* row_ends;
-  std::size_t elements, atoms, tiles;
-  const swpf_options_t& options;
-  const dim3 grid;
-  gcuda::standard_context_t& context;
-  state_prefetch_t hook;
-
-  template <swpf_algorithm_t policy, swpf_mechanism_t mechanism,
-            swpf_target_t target, swpf_scope_t scope, swpf_storage_t storage,
-            int variant>
-  void run() const {
-    const int slots = v2_slots(options);
-    const std::size_t row_bytes =
-        (options.threads * options.items + 1) * sizeof(offset_t);
-    std::size_t shared_bytes = row_bytes;
-    if constexpr (storage == swpf_storage_t::shared) {
-      constexpr auto stride = swpf::shared_slots_t<
-          graph_t, state_prefetch_t::uses_edge_weights>::bytes_per_record;
-      shared_bytes = ((row_bytes + 15) & ~std::size_t(15)) +
-                     stride * slots * options.threads;
-    }
-    // All supported GPUs offer at least 48 KiB per block without opting in.
-    if (shared_bytes + 2 * sizeof(coordinate_t<diagonal_t>) > 48 * 1024)
-      error::throw_if_exception(hipErrorInvalidValue,
-                               "V2 exceeds 48 KiB of shared memory per block");
-
-    merge_path_v2_kernel<policy, mechanism, target, scope, storage, variant,
-                         input_type, output_type>
-        <<<grid, options.threads, shared_bytes, context.stream()>>>(
-            graph, op, input, output, row_ends, elements, atoms, tiles,
-            options.items,
-            policy == swpf_algorithm_t::imv ? options.vector_width
-                                            : options.distance,
-            slots, hook);
-  }
-
-  void async_copy() const {
-#if defined(SM_TARGET) && SM_TARGET < 80
-    error::throw_if_exception(hipErrorInvalidValue,
-                             "async CSR staging requires SM80 or newer");
-#else
-    if constexpr (sizeof(typename graph_t::vertex_type) == 4 &&
-                  (!state_prefetch_t::uses_edge_weights || sizeof(weight_t) == 4)) {
-      run<swpf_algorithm_t::gp, swpf_mechanism_t::async_copy, swpf_target_t::l2,
-          swpf_scope_t::csr, swpf_storage_t::shared, 0>();
-    } else {
-      error::throw_if_exception(hipErrorInvalidValue,
-                               "async CSR staging requires 4-byte fields");
-    }
+  // Early exit if out-of-bound. thread_idx_start.x is relative to this tile's
+  // first row (tile_idx_start.x), so offset it to compare against elements.
+  if (tile_idx_start.x + thread_idx_start.x >= elements) {
+#if 0
+    printf("REACHED: (row,elements,nz) %d,%d,%d\n",  //
+           thread_idx_start.x,                       //
+           static_cast<offset_t>(elements),          //
+           tile_nonzeros[thread_idx_start.y]         //
+    );
 #endif
+    return;
   }
-};
+
+#pragma unroll
+  for (int ITEM = 0; ITEM < items_per_thread; ++ITEM) {
+    if (tile_nonzeros[thread_idx_start.y] <
+        tile_row_offsets_end[thread_idx_start.x]) {
+      // Global row (frontier position or vertex) this thread is processing.
+      offset_t row = tile_idx_start.x + thread_idx_start.x;
+
+      // Find the actual vertex by queuing the frontier/graph.
+      auto v = (input_type == advance_io_type_t::graph)
+                   ? type_t(row)
+                   : input.get_element_at(row);
+
+      // If vertex is invalid, exit. If we do this exit outside this
+      // if-condition, we skip a very important aspect of incrementing the
+      // thread_idx_start.x (in the else statement). This will cause parts of
+      // the frontier to be unexplored.
+      if (!gunrock::util::limits::is_valid(v))
+        continue;
+
+      // Contiguous index that goes from 0..num_edges_for_frontier, unique among
+      // all threads across all blocks.
+      offset_t global_contiguous_edge_index_processed =
+          std::min(static_cast<offset_t>(tile_nonzeros[thread_idx_start.y]),
+                   static_cast<offset_t>(atoms - 1));
+
+      // Some weird computation to figure out which edge we are
+      // processing in the frontier. This is simpler when being done
+      // for the whole graph, but for frontier with non-sorted subset of the
+      // graph vertices, we have to do this.
+      auto starting_edge = G.get_starting_edge(v);
+      // The first row of a tile has no previous entry in shared memory, so
+      // read it from global memory (it is 0 only for the very first row).
+      offset_t offset_for_correct_edge_for_this_vertex =
+          (thread_idx_start.x == 0)
+              ? ((row == 0) ? 0 : row_end_offsets[row - 1])
+              : tile_row_offsets_end[thread_idx_start.x - 1];
+
+      // We compute the edge in the Graph by finding the offset of a
+      // previous vertex in the segments array, and subtracting that
+      // from the global contiguous edge count + starting edge.
+      offset_t e = starting_edge + (global_contiguous_edge_index_processed -
+                                    offset_for_correct_edge_for_this_vertex);
+
+#if 0
+      printf("%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n",        //
+             gcuda::thread::global::id::x(),           //
+             thread_idx_start.x,                       //
+             v,                                        //
+             thread_idx_start.y,                       //
+             e,                                        //
+             global_contiguous_edge_index_processed,   //
+             starting_edge,                            //
+             offset_for_correct_edge_for_this_vertex,  //
+             tile_nonzeros[thread_idx_start.y],        //
+             tile_row_offsets_end[thread_idx_start.x]);
+#endif
+
+      // Fetch neighbor, weight, and run the op.
+      auto n = G.get_destination_vertex(e);
+      auto w = G.get_edge_weight(e);
+      bool cond = op(v, n, e, w);
+
+      // Output to an output frontier if it exists.
+      if (output_type != advance_io_type_t::none) {
+        type_t element = cond ? n : gunrock::numeric_limits<type_t>::invalid();
+        output.set_element_at(element, global_contiguous_edge_index_processed);
+      }
+
+      // Next edge.
+      ++thread_idx_start.y;
+    } else {
+      // Next source vertex.
+      ++thread_idx_start.x;
+    }
+  }
+}
 
 template <advance_direction_t direction,
           advance_io_type_t input_type,
@@ -327,90 +255,71 @@ template <advance_direction_t direction,
           typename graph_t,
           typename operator_t,
           typename frontier_t,
-          typename work_tiles_t,
-          typename state_prefetch_t = swpf::no_state_prefetch_t>
+          typename work_tiles_t>
 void execute(graph_t& G,
              operator_t op,
-             frontier_t* input,
-             frontier_t* output,
+             frontier_t& input,
+             frontier_t& output,
              work_tiles_t& segments,
-             gcuda::standard_context_t& context,
-             swpf_options_t requested = {},
-             state_prefetch_t state_prefetch = {}) {
-  const auto options = resolve_v2(requested);
-  if (const auto* reason = v2_configuration_error(options))
-    error::throw_if_exception(hipErrorInvalidValue, reason);
-  using value_t = typename frontier_t::type_t;
-  using offset_t = typename graph_t::edge_type;
-  const value_t* input_data = nullptr;
-  const offset_t* row_ends;
-  std::size_t elements, atoms;
-  if constexpr (input_type == advance_io_type_t::graph) {
-    elements = G.get_number_of_vertices();
-    atoms = G.get_number_of_edges();
-    row_ends = atoms ? G.get_row_offsets() + 1 : nullptr;
-  } else {
-    elements = input->get_number_of_elements();
-    atoms = elements ? compute_output_offsets<graph_t, frontier_t, work_tiles_t, true>(
-                           G, input, segments, context)
-                     : 0;
-    input_data = input->data();
-    row_ends = atoms ? segments.data().get() + 1 : nullptr;
-  }
+             gcuda::standard_context_t& context) {
+  using type_t = typename frontier_t::type_t;
+  // Merge-path works on the "prefix sum", so even if there is no output
+  // required for this; we still need the scan to balance the work.
+  std::size_t size_of_output = compute_output_offsets(
+      G, &input, segments, context,
+      (input_type == advance_io_type_t::graph) ? true : false);
 
-  value_t* output_data = nullptr;
-  if constexpr (output_type != advance_io_type_t::none) {
-    if (output->get_capacity() < atoms)
-      output->reserve(atoms);
-    output->set_number_of_elements(atoms);
-    output_data = output->data();
-  }
-  if (options.report_work)
-    std::cout << "V2 work rows=" << elements << " edges=" << atoms << '\n';
-  if (atoms == 0)
+  // If output frontier is empty, resize and return.
+  if (size_of_output <= 0) {
+    output.set_number_of_elements(0);
     return;
-
-  const auto tiles = math::divide_round_up(
-      elements + atoms, std::size_t(options.threads * options.items));
-  const auto max_x =
-      std::size_t(gcuda::properties::get_max_grid_dimension_x(context.ordinal()));
-  const dim3 grid(std::min(tiles, max_x), math::divide_round_up(tiles, max_x));
-  const launcher_t<input_type, output_type, graph_t, operator_t, value_t,
-                   state_prefetch_t>
-      launch{G, op, input_data, output_data, row_ends, elements, atoms, tiles,
-             options, grid, context, state_prefetch};
-
-  switch (options.algorithm) {
-    case swpf_algorithm_t::none:
-      dispatch_mechanism<swpf_algorithm_t::none, swpf_storage_t::reg, 0>(
-          options, launch);
-      break;
-    case swpf_algorithm_t::gp:
-      if (options.gp_interleaved)
-        dispatch_storage<swpf_algorithm_t::gp, 1>(options, launch);
-      else
-        dispatch_storage<swpf_algorithm_t::gp, 0>(options, launch);
-      break;
-    case swpf_algorithm_t::spp:
-      if (options.spp_stages == 2)
-        dispatch_storage<swpf_algorithm_t::spp, 2>(options, launch);
-      else
-        dispatch_storage<swpf_algorithm_t::spp, 3>(options, launch);
-      break;
-    case swpf_algorithm_t::amac:
-      dispatch_storage<swpf_algorithm_t::amac, 0>(options, launch);
-      break;
-    case swpf_algorithm_t::imv:
-      if constexpr (swpf::permits_edge_reordering<state_prefetch_t>::value)
-        dispatch_mechanism<swpf_algorithm_t::imv, swpf_storage_t::shared, 0>(
-            options, launch);
-      else
-        error::throw_if_exception(hipErrorInvalidValue,
-                                 "IMV requires an operator that permits reordering");
-      break;
   }
 
-  error::throw_if_exception(hipGetLastError(), "merge_path_v2 launch");
+  if constexpr (output_type != advance_io_type_t::none) {
+    /// @todo Resize the output (inactive) buffer to the new size.
+    /// Can be hidden within the frontier struct.
+    if (output.get_capacity() < size_of_output)
+      output.reserve(size_of_output);
+    output.set_number_of_elements(size_of_output);
+    output.fill(gunrock::numeric_limits<type_t>::invalid(), context.stream());
+  }
+
+  std::size_t num_elements = (input_type == advance_io_type_t::graph)
+                                 ? G.get_number_of_vertices()
+                                 : input.get_number_of_elements();
+
+  // Calculated number of blocks, if they do not fit into the x-dimension
+  // of dim3, overflow the rest to y-dimension (for larger problems)
+  int max_dim_x =
+      gcuda::properties::get_max_grid_dimension_x(context.ordinal());
+
+  // Kernel configuration.
+  constexpr std::size_t num_threads = 128;
+  constexpr std::size_t items_per_thread = 5;
+
+  // Tile size of merge path.
+  constexpr std::size_t merge_tile_size = num_threads * items_per_thread;
+
+  // Total number of work items to process.
+  std::size_t num_merge_items = num_elements + size_of_output;
+
+  // Number of tiles for the kernel.
+  std::size_t num_merge_tiles =
+      math::divide_round_up(num_merge_items, merge_tile_size);
+
+  std::size_t within_bounds =
+      std::min(num_merge_tiles, static_cast<std::size_t>(max_dim_x));
+  std::size_t overflow = math::divide_round_up(
+      num_merge_tiles, static_cast<std::size_t>(max_dim_x));
+
+  dim3 grid(within_bounds, overflow, 1);
+
+  // Launch kernel.
+  merge_path_v2_kernel<items_per_thread, num_threads, merge_tile_size,
+                       input_type, output_type>
+      <<<grid, num_threads, 0, context.stream()>>>(
+          G, op, input, output, segments.data().get(), num_merge_tiles);
+
   context.synchronize();
 }
 }  // namespace merge_path_v2

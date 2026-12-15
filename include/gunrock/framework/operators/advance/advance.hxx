@@ -25,6 +25,7 @@
 
 #if __HIP_PLATFORM_NVIDIA__
 #include <gunrock/framework/operators/advance/merge_path_v2.hxx>
+#include <gunrock/framework/operators/advance/merge_path_v2_optimized.hxx>
 #endif
 
 namespace gunrock {
@@ -108,13 +109,13 @@ void execute(graph_t& G,
              gcuda::multi_context_t& context,
              swpf_options_t swpf_options = {},
              state_prefetch_t state_prefetch = {}) {
-  if constexpr (lb != load_balance_t::merge_path_v2) {
+  if constexpr (lb != load_balance_t::merge_path_v2_optimized) {
     if (swpf_options.mechanism != swpf_mechanism_t::legacy ||
         (lb != load_balance_t::merge_path &&
          swpf_options.algorithm != swpf_algorithm_t::none))
       error::throw_if_exception(
           hipErrorInvalidValue,
-          "Software prefetch requires merge_path advance");
+          "Software scheduling requires merge_path or merge_path_v2_optimized");
   }
   if (context.size() == 1) {
     auto context0 = context.get_context(0);
@@ -125,7 +126,11 @@ void execute(graph_t& G,
 #if __HIP_PLATFORM_NVIDIA__
     } else if constexpr (lb == load_balance_t::merge_path_v2) {
       merge_path_v2::execute<direction, input_type, output_type>(
-          G, op, input, output, segments, *context0, swpf_options, state_prefetch);
+          G, op, *input, *output, segments, *context0);
+    } else if constexpr (lb == load_balance_t::merge_path_v2_optimized) {
+      const auto options = resolve_v2(swpf_options);
+      merge_path_v2_optimized::execute<input_type, output_type>(
+          G, op, input, output, segments, *context0, options, state_prefetch);
 #endif
     } else if constexpr (lb == load_balance_t::merge_path) {
       merge_path::execute<direction, input_type, output_type>(
@@ -268,21 +273,15 @@ void execute_runtime(graph_t& G,
                      bool swap_buffers = true,
                      swpf_options_t swpf_options = {},
                      state_prefetch_t state_prefetch = {}) {
-  if (lb != load_balance_t::merge_path_v2 &&
-      (swpf_options.mechanism != swpf_mechanism_t::legacy ||
-       (swpf_options.algorithm != swpf_algorithm_t::none &&
-        lb != load_balance_t::merge_path)))
-    error::throw_if_exception(hipErrorInvalidValue,
-                              "Software prefetch requires merge_path advance");
   // Dispatch to appropriate template instantiation based on runtime enum value
   if (lb == load_balance_t::thread_mapped) {
     execute<load_balance_t::thread_mapped, advance_direction_t::forward,
             advance_io_type_t::vertices, advance_io_type_t::vertices>(
-        G, E, op, context, swap_buffers);
+        G, E, op, context, swap_buffers, swpf_options, state_prefetch);
   } else if (lb == load_balance_t::block_mapped) {
     execute<load_balance_t::block_mapped, advance_direction_t::forward,
             advance_io_type_t::vertices, advance_io_type_t::vertices>(
-        G, E, op, context, swap_buffers);
+        G, E, op, context, swap_buffers, swpf_options, state_prefetch);
   } else if (lb == load_balance_t::merge_path) {
     execute<load_balance_t::merge_path, advance_direction_t::forward,
             advance_io_type_t::vertices, advance_io_type_t::vertices>(
@@ -290,6 +289,10 @@ void execute_runtime(graph_t& G,
 #if __HIP_PLATFORM_NVIDIA__
   } else if (lb == load_balance_t::merge_path_v2) {
     execute<load_balance_t::merge_path_v2, advance_direction_t::forward,
+            advance_io_type_t::vertices, advance_io_type_t::vertices>(
+        G, E, op, context, swap_buffers, swpf_options, state_prefetch);
+  } else if (lb == load_balance_t::merge_path_v2_optimized) {
+    execute<load_balance_t::merge_path_v2_optimized, advance_direction_t::forward,
             advance_io_type_t::vertices, advance_io_type_t::vertices>(
         G, E, op, context, swap_buffers, swpf_options, state_prefetch);
 #endif

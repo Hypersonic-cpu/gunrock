@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <gunrock/framework/operators/configs.hxx>
+#include <gunrock/framework/operators/advance/swpf/v2_configurations.hxx>
 #include <gunrock/algorithms/algorithms.hxx>
 
 namespace gunrock {
@@ -77,7 +78,8 @@ struct parameters_t {
             cxxopts::value<std::string>()->default_value("l2"))(
             "swpf-distance", "Software prefetch lookahead (1, 2, 4, 8)",
             cxxopts::value<std::string>()->default_value("2"))(
-            "schedule", "V2 scheduling policy (serial, gp, spp, amac, imv)",
+            "list-v2-configurations", "Print the compiled Merge Path V2 configurations")(
+            "schedule", "Optimized V2 scheduling policy (serial, gp, spp, amac, imv)",
             cxxopts::value<std::string>())(
             "prefetch", "V2 prefetch mechanism (off, hint, async_copy)",
             cxxopts::value<std::string>())(
@@ -87,9 +89,9 @@ struct parameters_t {
             cxxopts::value<std::string>())(
             "schedule-storage", "V2 state storage (reg, shared)",
             cxxopts::value<std::string>())(
-            "threads-per-block", "V2 threads per CTA (64, 128, 256)",
+            "threads-per-block", "V2 threads per CTA",
             cxxopts::value<int>())(
-            "items-per-thread", "V2 merge items per thread (5, 8, 11, 16, 32)",
+            "items-per-thread", "V2 merge items per thread",
             cxxopts::value<int>())(
             "group-size", "GP group size",
             cxxopts::value<int>())(
@@ -101,7 +103,7 @@ struct parameters_t {
             cxxopts::value<int>())(
             "inflight", "AMAC live records or IMV live vectors",
             cxxopts::value<int>())(
-            "vector-width", "IMV subgroup width (8, 16, 32)",
+            "vector-width", "IMV subgroup width",
             cxxopts::value<int>())(
             "filter_algorithm",
             "Filter algorithm (remove, predicated, compact, bypass)",
@@ -135,16 +137,31 @@ struct parameters_t {
 
     // Parse command line arguments
     auto result = options.parse(argc, argv);
-
-    if (result.count("help") || !result.count("market")) {
-      std::cout << options.help({""}) << std::endl;
-      std::exit(0);
-    }
-
     auto fail = [](const std::string& message) {
       std::cerr << "Error: " << message << std::endl;
       std::exit(EXIT_FAILURE);
     };
+    const bool graph_apps = algorithm == "Breadth First Search" ||
+        algorithm == "Single Source Shortest Path" || algorithm == "Page Rank";
+    if (result.count("list-v2-configurations")) {
+#if __HIP_PLATFORM_NVIDIA__
+      if (!graph_apps)
+        fail("Optimized V2 is available for bfs, sssp and pr");
+      auto configurations = nlohmann::json::array();
+      operators::advance::swpf::visit_v2_configurations([&](auto cfg) {
+        configurations.push_back(effective_v2_config(cfg.options()));
+        return false;
+      });
+      std::cout << configurations.dump(2) << '\n';
+      std::exit(0);
+#else
+      fail("Optimized V2 requires the NVIDIA backend");
+#endif
+    }
+    if (result.count("help") || !result.count("market")) {
+      std::cout << options.help({""}) << std::endl;
+      std::exit(0);
+    }
 
     filename = result["market"].as<std::string>();
     binary = util::is_binary_csr(filename);
@@ -228,20 +245,20 @@ struct parameters_t {
         result.count("spp-stages") || result.count("inflight") ||
         result.count("vector-width");
     const bool v2 = advance_load_balance == load_balance_t::merge_path_v2;
-    const bool graph_apps = algorithm == "Breadth First Search" ||
-        algorithm == "Single Source Shortest Path" || algorithm == "Page Rank";
+    const bool optimized =
+        advance_load_balance == load_balance_t::merge_path_v2_optimized;
 
     if (modern && legacy)
       fail("use either --swpf flags or the V2 scheduling and prefetch flags");
-    if (modern && !v2)
-      fail("V2 scheduling and prefetch flags require --advance=merge_path_v2");
-    if (v2 && !graph_apps && (modern || swpf.algorithm != swpf_algorithm_t::none))
-      fail("V2 scheduling is available for bfs, sssp and pr");
+    if (modern && !optimized)
+      fail("V2 scheduling and prefetch flags require --advance=merge_path_v2_optimized");
+    if (optimized && !graph_apps)
+      fail("Optimized V2 is available for bfs, sssp and pr");
 #if !__HIP_PLATFORM_NVIDIA__
-    if (v2)
-      fail("merge_path_v2 requires the NVIDIA backend");
+    if (v2 || optimized)
+      fail("Merge Path V2 requires the NVIDIA backend");
 #endif
-    if (!v2 && swpf.algorithm != swpf_algorithm_t::none) {
+    if (!optimized && swpf.algorithm != swpf_algorithm_t::none) {
       if (algorithm != "Breadth First Search" &&
           algorithm != "Single Source Shortest Path" &&
           algorithm != "Betweenness Centrality")
@@ -323,48 +340,20 @@ struct parameters_t {
           swpf.distance > swpf.items)
         fail("group size or inflight count exceeds items-per-thread");
     }
-    if (v2) {
+    if (v2 || optimized) {
       swpf.report_work = std::getenv("GUNROCK_V2_REPORT_WORK") != nullptr;
-      const auto effective = resolve_v2(swpf);
-      if (const auto* reason = v2_configuration_error(effective))
-        fail(reason);
-      const char* schedule[] = {"serial", "gp", "spp", "amac", "imv"};
-      const char* prefetch[] = {"legacy", "off", "hint", "async_copy"};
-      const char* scope[] = {"csr", "state", "both"};
-      v2_config = {
-          {"advance", "merge_path_v2"},
-          {"schedule", schedule[static_cast<int>(effective.algorithm)]},
-          {"prefetch", prefetch[static_cast<int>(effective.mechanism)]},
-          {"threads_per_block", effective.threads},
-          {"items_per_thread", effective.items},
-          {"schedule_storage", effective.storage == swpf_storage_t::shared ? "shared" : "reg"},
-          {"slots", v2_slots(effective)},
-      };
-      if (effective.mechanism == swpf_mechanism_t::hint) {
-        v2_config["prefetch_target"] = effective.target == swpf_target_t::l1 ? "l1" : "l2";
-        v2_config["prefetch_scope"] = scope[static_cast<int>(effective.scope)];
-      }
-      if (effective.algorithm == swpf_algorithm_t::gp) {
-        v2_config["group_size"] = v2_slots(effective);
-        v2_config["gp_order"] = effective.gp_interleaved ? "interleaved" : "split";
-      } else if (effective.algorithm == swpf_algorithm_t::amac ||
-                 effective.algorithm == swpf_algorithm_t::imv) {
-        v2_config["inflight"] = effective.algorithm == swpf_algorithm_t::imv
-                                    ? effective.distance : v2_slots(effective);
-        if (effective.algorithm == swpf_algorithm_t::imv)
-          v2_config["vector_width"] = effective.vector_width;
-      } else {
-        if (effective.algorithm == swpf_algorithm_t::spp)
-          v2_config["spp_stages"] = effective.spp_stages;
-        if (effective.algorithm == swpf_algorithm_t::spp ||
-            effective.mechanism == swpf_mechanism_t::hint)
-          v2_config["pipeline_distance"] = effective.distance;
+      nlohmann::json config = {{"advance", "merge_path_v2"}};
+      if (optimized) {
+        const auto effective = resolve_v2(swpf);
+        if (!advance::swpf::has_v2_configuration(effective))
+          fail(advance::swpf::v2_configuration_unavailable);
+        config = effective_v2_config(effective);
       }
       const auto requested = requested_v2_flags(result);
       v2_config = {
           {"requested", {{"interface", legacy ? "legacy" : modern ? "v2" : "default"},
                          {"flags", requested}, {"distance", swpf.distance}}},
-          {"effective", v2_config}};
+          {"effective", config}};
 
       std::cout << "V2 configuration " << v2_config.dump() << '\n';
     }
@@ -394,6 +383,44 @@ struct parameters_t {
     if (result.count("uniquify_percent") == 1) {
       uniquify_percent = result["uniquify_percent"].as<float>();
     }
+  }
+
+  static nlohmann::json effective_v2_config(
+      const operators::swpf_options_t& effective) {
+    using namespace operators;
+    const char* schedule[] = {"serial", "gp", "spp", "amac", "imv"};
+    const char* prefetch[] = {"legacy", "off", "hint", "async_copy"};
+    const char* scope[] = {"csr", "state", "both"};
+    nlohmann::json config = {
+        {"advance", "merge_path_v2_optimized"},
+        {"schedule", schedule[static_cast<int>(effective.algorithm)]},
+        {"prefetch", prefetch[static_cast<int>(effective.mechanism)]},
+        {"threads_per_block", effective.threads},
+        {"items_per_thread", effective.items},
+        {"schedule_storage", effective.storage == swpf_storage_t::shared ? "shared" : "reg"},
+        {"slots", v2_slots(effective)},
+    };
+    if (effective.mechanism == swpf_mechanism_t::hint) {
+      config["prefetch_target"] = effective.target == swpf_target_t::l1 ? "l1" : "l2";
+      config["prefetch_scope"] = scope[static_cast<int>(effective.scope)];
+    }
+    if (effective.algorithm == swpf_algorithm_t::gp) {
+      config["group_size"] = v2_slots(effective);
+      config["gp_order"] = effective.gp_interleaved ? "interleaved" : "split";
+    } else if (effective.algorithm == swpf_algorithm_t::amac ||
+               effective.algorithm == swpf_algorithm_t::imv) {
+      config["inflight"] = effective.algorithm == swpf_algorithm_t::imv
+                                  ? effective.distance : v2_slots(effective);
+      if (effective.algorithm == swpf_algorithm_t::imv)
+        config["vector_width"] = effective.vector_width;
+    } else {
+      if (effective.algorithm == swpf_algorithm_t::spp)
+        config["spp_stages"] = effective.spp_stages;
+      if (effective.algorithm == swpf_algorithm_t::spp ||
+          effective.mechanism == swpf_mechanism_t::hint)
+        config["pipeline_distance"] = effective.distance;
+    }
+    return config;
   }
 
   static nlohmann::json requested_v2_flags(const cxxopts::ParseResult& result) {
@@ -505,6 +532,8 @@ operators::load_balance_t parse_load_balance(std::string str) {
     return operators::load_balance_t::merge_path;
   if (str == "merge_path_v2")
     return operators::load_balance_t::merge_path_v2;
+  if (str == "merge_path_v2_optimized")
+    return operators::load_balance_t::merge_path_v2_optimized;
   if (str == "work_stealing")
     return operators::load_balance_t::work_stealing;
 

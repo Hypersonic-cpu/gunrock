@@ -206,6 +206,14 @@ get_git_head_revision(GIT_REFSPEC GIT_SHA1)
 ############ TARGET COMPILER DEFINITIONS ###########
 ####################################################
 if(${ESSENTIALS_NVIDIA_BACKEND})
+  set(ESSENTIALS_MPV2_CONFIGURATIONS "" CACHE FILEPATH
+      "Optional header with the compiled Merge Path V2 configuration list")
+  if(ESSENTIALS_MPV2_CONFIGURATIONS)
+    get_filename_component(mpv2_configurations "${ESSENTIALS_MPV2_CONFIGURATIONS}"
+                           ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
+    target_compile_definitions(essentials INTERFACE
+        GUNROCK_MPV2_CONFIGURATIONS="${mpv2_configurations}")
+  endif()
   target_compile_definitions(essentials
     INTERFACE 
       SM_TARGET=${CMAKE_CUDA_ARCHITECTURES}

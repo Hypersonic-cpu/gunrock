@@ -112,8 +112,15 @@ remain valid. On V2, legacy GP uses interleaved issue order and legacy SPP
 uses three stages. Both use CSR plus application-state hints and retain
 the requested legacy target and distance. Use one flag interface per command.
 
-GP batches CSR loads. Its split issue order resolves all valid destinations
-before deriving dependent state hints. SPP pipelines CSR discovery, data
+GP batches CSR loads. Group size counts actual edges per lane. Merge items
+include both edges and row ends. A lane assigned five edges uses batches of
+four and one with `--group-size=4`, or a single batch with
+`--group-size=5`. The tuning driver compares both sizes at 64×5 and 128×5
+in the register and shared layouts. Shapes with more than eight merge
+items can use several GP batches. Their full-group candidates appear as
+skipped in the manifest because the implementation caps live slots at eight.
+GP's split issue order resolves all valid destinations before deriving
+dependent state hints. SPP pipelines CSR discovery, data
 loads and consumption with a bounded ring. AMAC interleaves per-record
 states and refills retired slots. These policies preserve each thread's
 consumption order. IMV buffers partial subgroups between merge-cursor

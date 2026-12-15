@@ -45,6 +45,26 @@ def fixtures(folder):
 
 def validate_schedule_models():
     """Check retirement, ring ownership and residual drain over small streams."""
+    # A merge item can be a row end, including the last item in the lane.
+    for length in range(6):
+        for mask in range(1 << length):
+            items = [i if mask & (1 << i) else None for i in range(length)]
+            edges = [item for item in items if item is not None]
+            for group in (4, 5):
+                cursor = 0
+                batches = []
+                while cursor < length:
+                    batch = []
+                    while len(batch) < group and cursor < length:
+                        item = items[cursor]
+                        cursor += 1
+                        if item is not None:
+                            batch.append(item)
+                    if batch:
+                        batches.append(batch)
+                assert [edge for batch in batches for edge in batch] == edges
+                assert len(batches) == (len(edges) + group - 1) // group
+
     for count in range(33):
         expected = list(range(count))
         for distance in range(1, 9):

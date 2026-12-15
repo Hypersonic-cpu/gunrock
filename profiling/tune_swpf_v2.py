@@ -21,6 +21,7 @@ from run_native_suite import NativeRunner, REPO, Suite
 THREADS = (64, 128, 256)
 ITEMS = (5, 8, 11, 16, 32)
 DEFAULT = (128, 5)
+MAX_SLOTS = 8
 CUDA_HOME = Path("/usr/local/cuda-12.8")
 
 
@@ -51,9 +52,17 @@ def config(policy, shape=DEFAULT, storage="reg", **kwargs):
             "threads-per-block": threads, "items-per-thread": items, **kwargs}
 
 
+def group_sizes(items, budget):
+    # Keep the full-group point explicit, even when it exceeds the slot cap.
+    # The manifest will then show why that point was skipped.
+    sizes = {4, min(MAX_SLOTS, items), items} if budget == "screen" else (
+        set(range(1, min(MAX_SLOTS, items) + 1)) | {items})
+    return sorted(sizes)
+
+
 def knobs(shape):
     for storage in ("reg", "shared"):
-        for group in sorted({1, 2, 4, 8, 16, shape[1]}):
+        for group in group_sizes(shape[1], "broad"):
             yield config("gp", shape, storage, **{"group-size": group})
         for stages, distance in itertools.product((2, 3), (1, 2, 4, 8)):
             yield config("spp", shape, storage, **{
@@ -85,16 +94,16 @@ def skip_reason(cfg, app):
         slots = min(items, 1 + cfg["pipeline-distance"])
     if policy in {"gp", "amac"} and slots > items:
         return "size exceeds the thread's merge items"
-    if slots > 8:
+    if slots > MAX_SLOTS:
         return "implementation limit of eight live slots"
     if cfg["schedule-storage"] == "shared":
         rows = ((4 * (threads * items + 1) + 15) // 16) * 16
         state = (16 if app == "bfs" else 20) * threads * slots
         if rows + state + 32 > 48 * 1024:
             return "compiled shared-memory layout exceeds the 48 KiB launch limit"
-    if (app == "bfs" and cfg.get("prefetch-scope") == "state"
+    if (app in {"bfs", "sssp"} and cfg.get("prefetch-scope") == "state"
             and cfg.get("prefetch-target") == "l1"):
-        return "BFS state hook uses L2 for its atomic address"
+        return f"{app.upper()} state-only hook uses L2 for all addresses"
     return ""
 
 
@@ -114,17 +123,34 @@ def hint_variants(cfg):
         yield {**cfg, "prefetch": "async_copy"}
 
 
+def canonical(cfg):
+    cfg = dict(cfg)
+    if cfg["schedule"] == "gp":
+        if cfg["prefetch"] != "hint" or cfg.get("prefetch-scope") == "csr":
+            cfg["gp-order"] = "split"
+        else:
+            cfg.setdefault("gp-order", "split")
+    return cfg
+
+
+def config_key(cfg):
+    return tuple(sorted(canonical(cfg).items()))
+
+
 def select(rows, limit, group):
     used = {}
-    for row in sorted(rows, key=lambda r: float(r["gpu_median_ms"])):
-        cfg = row["requested"]
+    # Use the latest measurement of each configuration. Repeated controls
+    # from earlier stages must not consume several places in the shortlist.
+    distinct = {config_key(row["requested"]): row for row in rows}
+    for row in sorted(distinct.values(), key=lambda r: float(r["gpu_median_ms"])):
+        cfg = canonical(row["requested"])
         key = group(cfg)
         if used.get(key, 0) < limit:
             used[key] = used.get(key, 0) + 1
             yield cfg
 
 
-def candidates(stage, history, budget):
+def candidates(stage, history, budget, app):
     if stage == "A":
         for shape in itertools.product(THREADS, ITEMS):
             yield config("serial", shape)
@@ -135,11 +161,12 @@ def candidates(stage, history, budget):
         else:
             best = list(select(history, 3, lambda _: None))
             shape_list = [DEFAULT, (128, 16), (128, 32), *map(shape_of, best)]
-        for shape in dict.fromkeys(shape_list):
+        for shape in dict.fromkeys([*shape_list, (64, 5)]):
             if budget == "screen":
+                for storage, group in itertools.product(
+                        ("reg", "shared"), group_sizes(shape[1], budget)):
+                    yield config("gp", shape, storage, **{"group-size": group})
                 for policy, storage, kwargs in [
-                    ("gp", "reg", {"group-size": 4}),
-                    ("gp", "shared", {"group-size": 4}),
                     ("spp", "reg", {"spp-stages": 2, "pipeline-distance": 2}),
                     ("spp", "reg", {"spp-stages": 3, "pipeline-distance": 2}),
                     ("spp", "shared", {"spp-stages": 3, "pipeline-distance": 2}),
@@ -155,6 +182,12 @@ def candidates(stage, history, budget):
             yield from hint_variants(cfg)
         scheduled = [r for r in history if r["requested"]["schedule"] != "serial"]
         picks = list(select(scheduled, 1 if budget == "screen" else 2, policy_key))
+        # An off-mode ranking cannot rule out a different outcome under hints
+        # or async copy. Keep both sides of the 4-vs-5 comparison under both
+        # five-item geometries and both storage layouts.
+        for shape, storage, group in itertools.product(
+                ((64, 5), DEFAULT), ("reg", "shared"), (4, 5)):
+            picks.append(config("gp", shape, storage, **{"group-size": group}))
         for cfg in picks:
             yield cfg
             yield from hint_variants(cfg)
@@ -169,7 +202,8 @@ def candidates(stage, history, budget):
             if budget != "screen":
                 shape = shape_of(cfg)
                 legal = [c for c in knobs(shape) if policy_key(c) == policy_key(cfg)
-                         and c["schedule-storage"] == cfg["schedule-storage"]]
+                         and c["schedule-storage"] == cfg["schedule-storage"]
+                         and not skip_reason(c, app)]
                 if legal:
                     for alternative in (legal[0], legal[-1]):
                         yield alternative
@@ -179,22 +213,34 @@ def candidates(stage, history, budget):
             lambda c: (*policy_key(c), c["prefetch"]))
         for cfg in select(history, 1, group):
             for key, values in (("threads-per-block", THREADS), ("items-per-thread", ITEMS),
-                                ("group-size", (1, 2, 4, 8)), ("pipeline-distance", (1, 2, 4, 8)),
+                                ("group-size", range(1, min(MAX_SLOTS, cfg["items-per-thread"]) + 1)),
+                                ("pipeline-distance", (1, 2, 4, 8)),
                                 ("inflight", (2, 4, 8)), ("vector-width", (8, 16, 32))):
                 if key not in cfg:
                     continue
+                # For G=4 at I=5, G=5 is the useful boundary case when
+                # the screen budget permits only one equally near neighbor.
                 adjacent = sorted((v for v in values if v != cfg[key]),
-                                  key=lambda v: abs(v - cfg[key]))
-                for value in adjacent[:1 if budget == "screen" else 2]:
-                    yield {**cfg, key: value}
+                                  key=lambda v: (abs(v - cfg[key]), -v))
+                neighbors = []
+                for value in adjacent:
+                    neighbor = {**cfg, key: value}
+                    if key == "items-per-thread" and cfg["schedule"] == "gp":
+                        group = cfg["group-size"]
+                        if group == min(MAX_SLOTS, cfg["items-per-thread"]):
+                            neighbor["group-size"] = min(MAX_SLOTS, value)
+                    if not skip_reason(neighbor, app):
+                        neighbors.append(neighbor)
+                yield from neighbors[:1 if budget == "screen" else 2]
     if stage == "E":
         yield config("serial")
         yield from select(history, 3, lambda _: None)
         best_by_mechanism = list(select(history, 1, lambda c: c["prefetch"]))
         yield from best_by_mechanism
-        for cfg in best_by_mechanism:
-            if cfg["prefetch"] != "off":
-                yield paired_off(cfg)
+        five_item_gp = [r for r in history if r["requested"]["schedule"] == "gp"
+                        and r["requested"]["items-per-thread"] == 5
+                        and r["requested"]["group-size"] in (4, 5)]
+        yield from select(five_item_gp, 1, lambda _: None)
 
 
 def key_for(app, graph, source):
@@ -218,8 +264,9 @@ def load_history(folder, through):
             if row["status"] != "OK":
                 continue
             cfg = json.loads(row["v2_configuration"])
-            row["requested"] = {k.replace("_", "-"): v for k, v in cfg.items()
-                                if k not in {"slots", "advance"}}
+            row["requested"] = canonical({
+                k.replace("_", "-"): v for k, v in cfg.items()
+                if k not in {"slots", "advance"}})
             row["stage"] = stage
             history.setdefault(key, []).append(row)
     return history
@@ -231,7 +278,7 @@ def paired_off(cfg):
     off["prefetch"] = "off"
     if off["schedule"] == "serial":
         off.pop("pipeline-distance", None)
-    return off
+    return canonical(off)
 
 
 def common_configs(history):
@@ -243,7 +290,7 @@ def common_configs(history):
             continue
         references[key] = float(default[-1]["gpu_median_ms"])
         for row in rows:
-            identity = tuple(sorted(row["requested"].items()))
+            identity = config_key(row["requested"])
             times.setdefault(identity, {})[key] = float(row["gpu_median_ms"])
     if len(references) != 9:
         return []
@@ -269,11 +316,18 @@ def make_suite(args):
             source = case.get("source", [0])[0]
             key = key_for(app, case["graph"], source)
             seen = set()
-            proposed = list(candidates(stage, history.get(key, []), args.budget))
+            proposed = list(candidates(stage, history.get(key, []), args.budget, app))
             if stage == "E":
                 proposed.extend(cfg for _, cfg in common_configs(history)[:1])
+                proposed += [{**cfg, "group-size": 5 if cfg["group-size"] == 4 else 4}
+                             for cfg in proposed if cfg["schedule"] == "gp"
+                             and cfg["items-per-thread"] == 5
+                             and cfg["group-size"] in (4, 5)]
+                proposed += [paired_off(cfg) for cfg in proposed
+                             if cfg["prefetch"] != "off"]
             for cfg in proposed:
-                identity = tuple(sorted(cfg.items()))
+                cfg = canonical(cfg)
+                identity = config_key(cfg)
                 if identity in seen:
                     continue
                 seen.add(identity)
@@ -365,7 +419,7 @@ def report(folder):
             if row["requested"]["prefetch"] != "off":
                 pair = paired_off(row["requested"])
                 off = next((float(r["gpu_median_ms"]) for r in reversed(rows)
-                            if r["requested"] == pair), None)
+                            if r["stage"] == row["stage"] and r["requested"] == pair), None)
                 row["paired_off_ms"] = off
                 row["vs_paired_off"] = off / median if off else ""
             all_rows.append(row)
